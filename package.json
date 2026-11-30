@@ -34,10 +34,10 @@
   },
   "main": "./dist-electron/index.js",
   "dependencies": {
-    "@atproto/api": "0.29.4",
+    "@atproto/api": "0.32.5",
     "@atproto/jwk-jose": "0.2.4",
-    "@atproto/oauth-client": "0.8.10",
-    "@atproto/oauth-client-node": "0.5.12",
+    "@atproto/oauth-client": "0.9.6",
+    "@atproto/oauth-client-node": "0.5.19",
     "@sentry/electron": "8.4.0",
     "electron-fetch": "1.9.1",
     "electron-log": "5.4.4",
