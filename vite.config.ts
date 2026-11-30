@@ -3,11 +3,12 @@ import path from "node:path";
 import electron from "vite-plugin-electron/simple";
 import { notBundle } from "vite-plugin-electron/plugin";
 import vue from "@vitejs/plugin-vue";
+import compiler from "./scripts/vue-compiler.mjs";
 import vueJsx from "@vitejs/plugin-vue-jsx";
 
 export default defineConfig({
   plugins: [
-    vue(),
+    vue({ compiler }),
     vueJsx(),
     electron({
       main: {
