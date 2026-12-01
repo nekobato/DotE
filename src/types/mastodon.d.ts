@@ -181,6 +181,11 @@ export type MastodonToot = {
   content: string;
   filtered: Array<any>;
   reblog?: Omit<MastodonToot, "reblog">;
+  quote?: {
+    state: string;
+    quoted_status?: MastodonToot | null;
+    quoted_status_id?: string | null;
+  } | null;
   application?: {
     name: string;
     website?: string;

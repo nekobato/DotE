@@ -3,6 +3,7 @@ import { ElDialog, ElMessage } from "element-plus";
 import { computed, ref, useId, useTemplateRef, watch } from "vue";
 import type { MisskeyNote } from "@shared/types/misskey";
 import type { PostAction } from "@/types/post-action";
+import type { ThreadTarget } from "@/types/post-thread";
 import { useTimelineStore } from "@/store/timeline";
 import { useMisskeyNoteManagementStore } from "@/store/misskeyNoteManagement";
 import PostActionDropdown from "./PostActionDropdown.vue";
@@ -12,6 +13,7 @@ const props = defineProps<{
   currentInstanceUrl?: string;
   actions: PostAction[];
   createdAt?: string;
+  threadTarget?: ThreadTarget;
 }>();
 const emit = defineEmits<{ select: [command: string] }>();
 const timeline = useTimelineStore();
@@ -133,6 +135,7 @@ const closeDialog = (done: () => void) => {
     ref="actionMenu"
     :actions="actions"
     :createdAt="props.createdAt"
+    :thread-target="props.threadTarget"
     @select="selectAction"
     @open="loadState"
   />

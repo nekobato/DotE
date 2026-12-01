@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { ipcSend } from "@/utils/ipc";
 import { parseMisskeyAttachments } from "@/utils/misskey";
+import { misskeyThreadTarget } from "@/utils/postThread";
 import type { MisskeyEntities, MisskeyNote } from "@shared/types/misskey";
 import { computed, type PropType } from "vue";
 import MisskeyNoteContent from "./MisskeyNoteContent.vue";
 import PostAttachments from "./PostAttachments.vue";
 import MisskeyNotificationContent from "./MisskeyNotificationContent.vue";
 import PostActionDropdown from "./PostActionDropdown.vue";
+import ThreadEntryButton from "@/components/PostThread/ThreadEntryButton.vue";
 
 const props = defineProps({
   notification: {
@@ -104,6 +106,12 @@ const postActionNoteId = computed(() => {
   if (!("note" in props.notification)) return undefined;
   return props.notification.note.id;
 });
+const threadTarget = computed(() => {
+  const notification = props.notification;
+  return "note" in notification && notification.note
+    ? misskeyThreadTarget(notification.note as MisskeyNote)
+    : undefined;
+});
 
 const openPost = () => {
   const noteId = postActionNoteId.value;
@@ -169,6 +177,7 @@ const runPostAction = (command: string) => {
         <span class="emoji-default" v-else>{{ reaction.name }}</span>
       </div>
     </div>
+    <ThreadEntryButton :target="threadTarget" />
     <PostActionDropdown :actions="postActions" @select="runPostAction" />
   </div>
 </template>

@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { Icon } from "@iconify/vue";
 import { ElDropdown, ElDropdownItem, ElDropdownMenu } from "element-plus";
-import { computed, ref, useTemplateRef } from "vue";
+import { computed, inject, ref, useTemplateRef } from "vue";
 import { formatPostDateTime } from "@/utils/postDate";
 import type { PostAction } from "@/types/post-action";
+import { openPostThreadKey, type ThreadTarget } from "@/types/post-thread";
 
 const props = defineProps<{
   actions: PostAction[];
   createdAt?: string;
+  threadTarget?: ThreadTarget;
 }>();
 
 const emit = defineEmits<{
@@ -20,11 +22,21 @@ const trigger = useTemplateRef<HTMLButtonElement>("trigger");
 defineExpose({ focusTrigger: () => trigger.value?.focus() });
 
 const formattedCreatedAt = computed(() => formatPostDateTime(props.createdAt));
+const openThread = inject(openPostThreadKey, null);
+const actions = computed<PostAction[]>(() =>
+  openThread && props.threadTarget
+    ? [{ command: "thread", icon: "mingcute:chat-4-line", label: "会話を表示" }, ...props.actions]
+    : props.actions,
+);
 
 /**
  * Emit a selected action command from Element Plus dropdown events.
  */
 const selectAction = (command: string | number | object) => {
+  if (command === "thread" && openThread && props.threadTarget) {
+    openThread(props.threadTarget, trigger.value);
+    return;
+  }
   if (typeof command === "string") {
     emit("select", command);
   }
@@ -40,7 +52,7 @@ const setDropdownOpen = (visible: boolean) => {
 </script>
 
 <template>
-  <div class="dote-post-actions" :class="{ 'is-open': isDropdownOpen }" v-if="props.actions.length">
+  <div class="dote-post-actions" :class="{ 'is-open': isDropdownOpen }" v-if="actions.length">
     <time
       class="dote-post-action-created-at"
       v-if="formattedCreatedAt"
@@ -62,7 +74,7 @@ const setDropdownOpen = (visible: boolean) => {
       <template #dropdown>
         <ElDropdownMenu>
           <ElDropdownItem
-            v-for="action in props.actions"
+            v-for="action in actions"
             :key="action.command"
             :command="action.command"
             :disabled="action.disabled"

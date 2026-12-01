@@ -7,6 +7,7 @@ import { MastodonToot } from "@/types/mastodon";
 import { parseMastodonText } from "@/utils/mastodon";
 import { vSafeHtml } from "@/utils/safeHtmlDirective";
 import { resolvePostCreatedAt } from "@/utils/postDate";
+import { mastodonThreadTarget } from "@/utils/postThread";
 import PostAttachmentsContainer from "./PostAttachmentsContainer.vue";
 import PostActionDropdown from "./PostActionDropdown.vue";
 
@@ -48,6 +49,7 @@ const post = computed(() => {
 });
 
 const postCreatedAt = computed(() => resolvePostCreatedAt(post.value));
+const threadTarget = computed(() => mastodonThreadTarget(props.post));
 
 const postType = computed(() => {
   if (props.post.reblog) {
@@ -198,7 +200,12 @@ const runPostAction = (command: string) => {
         <span class="count">{{ props.post.favourites_count }}</span>
       </button>
     </div>
-    <PostActionDropdown :actions="postActions" :createdAt="postCreatedAt" @select="runPostAction" />
+    <PostActionDropdown
+      :actions="postActions"
+      :createdAt="postCreatedAt"
+      :thread-target="threadTarget"
+      @select="runPostAction"
+    />
   </div>
 </template>
 

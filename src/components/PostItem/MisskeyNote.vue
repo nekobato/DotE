@@ -6,6 +6,7 @@ import { useMisskeyNote } from "@/composables/useMisskeyNote";
 import { useMisskeyReactions } from "@/composables/useMisskeyReactions";
 import { usePostActions } from "@/composables/usePostActions";
 import { resolvePostCreatedAt } from "@/utils/postDate";
+import { misskeyThreadTarget } from "@/utils/postThread";
 import MisskeyNoteContent from "./MisskeyNoteContent.vue";
 import PostAttachments from "./PostAttachments.vue";
 import PostAttachmentsContainer from "./PostAttachmentsContainer.vue";
@@ -16,6 +17,8 @@ const props = withDefaults(defineProps<MisskeyNoteProps>(), {
   emojis: () => [],
   showReactions: true,
   showActions: true,
+  showEmbeddedQuote: true,
+  subscribeToUpdates: true,
   theme: "default",
 });
 
@@ -39,6 +42,9 @@ const { postType, renoteType, displayNote, postAttachments, setupStreamSubscript
 const { reactions, isReacted } = useMisskeyReactions(postRef, emojisRef);
 
 const postCreatedAt = computed(() => resolvePostCreatedAt(props.post));
+const threadTarget = computed(() => misskeyThreadTarget(props.post));
+const showQuote = computed(() => props.showEmbeddedQuote || postType.value !== "quote");
+const visibleAttachments = computed(() => (showQuote.value || props.post.files?.length ? postAttachments.value : []));
 
 const {
   openPost: openPostAction,
@@ -130,7 +136,7 @@ const runPostAction = (command: string) => {
 };
 
 // Setup stream subscription
-setupStreamSubscription();
+if (props.subscribeToUpdates) setupStreamSubscription();
 </script>
 
 <template>
@@ -147,7 +153,7 @@ setupStreamSubscription();
         @openUserPage="openUserPage"
       />
       <MisskeyNoteContent
-        v-if="props.post.renote"
+        v-if="showQuote && props.post.renote"
         :note="props.post.renote as MisskeyNote"
         :originNote="props.post"
         :type="renoteType"
@@ -159,8 +165,8 @@ setupStreamSubscription();
         @openUserPage="openUserPage"
       />
     </div>
-    <PostAttachmentsContainer v-if="postAttachments?.length" class="attachments">
-      <PostAttachments :attachments="postAttachments" />
+    <PostAttachmentsContainer v-if="visibleAttachments?.length" class="attachments">
+      <PostAttachments :attachments="visibleAttachments" />
     </PostAttachmentsContainer>
     <div class="note-stats" v-if="displayNote.repliesCount != null || displayNote.renoteCount != null">
       <span class="stat" v-if="displayNote.repliesCount != null">
@@ -195,9 +201,16 @@ setupStreamSubscription();
       :currentInstanceUrl="props.currentInstanceUrl"
       :actions="postActions"
       :createdAt="postCreatedAt"
+      :thread-target="threadTarget"
       @select="runPostAction"
     />
-    <PostActionDropdown v-else :actions="postActions" :createdAt="postCreatedAt" @select="runPostAction" />
+    <PostActionDropdown
+      v-else
+      :actions="postActions"
+      :createdAt="postCreatedAt"
+      :thread-target="threadTarget"
+      @select="runPostAction"
+    />
   </div>
 </template>
 

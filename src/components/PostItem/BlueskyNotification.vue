@@ -2,10 +2,12 @@
 import type { BlueskyNotification as BlueskyNotificationType } from "@/types/bluesky";
 import { ipcSend } from "@/utils/ipc";
 import { resolveBlueskyProfileUrl } from "@/utils/blueskyWebUrl";
+import { blueskyThreadTarget } from "@/utils/postThread";
 import { AppBskyFeedDefs, AppBskyFeedPost } from "@atproto/api";
 import { Icon } from "@iconify/vue";
 import { computed, type PropType } from "vue";
 import BlueskyPost from "./BlueskyPost.vue";
+import ThreadEntryButton from "@/components/PostThread/ThreadEntryButton.vue";
 
 const props = defineProps({
   notification: {
@@ -117,6 +119,13 @@ const notificationPost = computed<AppBskyFeedDefs.FeedViewPost | undefined>(() =
     },
   };
 });
+const threadTarget = computed(() => {
+  const { uri, reasonSubject } = props.notification;
+  return (
+    blueskyThreadTarget(uri, notificationPost.value?.post) ??
+    (reasonSubject ? blueskyThreadTarget(reasonSubject) : undefined)
+  );
+});
 
 const openUserPage = () => {
   ipcSend("open-url", {
@@ -127,14 +136,17 @@ const openUserPage = () => {
 
 <template>
   <div class="dote-post bluesky-notification" :class="{ unread: !props.notification.isRead }">
-    <button class="notification-summary" type="button" @click="openUserPage">
-      <img class="notification-avatar" :src="props.notification.author.avatar || ''" alt="" />
-      <Icon class="notification-icon" :icon="reasonIcon" />
-      <span class="notification-text">
-        <span class="username">{{ authorName }}</span>
-        <span>{{ reasonLabel }}</span>
-      </span>
-    </button>
+    <div class="notification-header">
+      <button class="notification-summary" type="button" @click="openUserPage">
+        <img class="notification-avatar" :src="props.notification.author.avatar || ''" alt="" />
+        <Icon class="notification-icon" :icon="reasonIcon" />
+        <span class="notification-text">
+          <span class="username">{{ authorName }}</span>
+          <span>{{ reasonLabel }}</span>
+        </span>
+      </button>
+      <ThreadEntryButton :target="threadTarget" />
+    </div>
     <BlueskyPost
       v-if="notificationPost"
       class="notification-post"
@@ -169,12 +181,19 @@ const openUserPage = () => {
   }
 }
 
+.notification-header {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
 .notification-summary {
   display: flex;
   gap: 6px;
   align-items: center;
   justify-content: flex-start;
   width: 100%;
+  min-width: 0;
   min-height: 24px;
   padding: 0;
   color: var(--dote-color-white-t5);
