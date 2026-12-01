@@ -14,3 +14,4 @@ export const BLUESKY_REDIRECT_URI = "io.github.nekobato:/oauth/bluesky/callback"
  */
 export const BLUESKY_SCOPE = "atproto transition:generic";
 
+export const BLUESKY_RECONNECT_REQUIRED = "bluesky_reconnect_required";

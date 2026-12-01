@@ -2,11 +2,19 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { NodeSavedSession } from "@atproto/oauth-client-node";
+import type { User } from "../shared/types/store";
 import type { StoreSchema } from "./db";
 
 const { context } = vi.hoisted(() => ({ context: { directory: "" } }));
 
-vi.mock("electron", () => ({ safeStorage: { isEncryptionAvailable: () => false } }));
+vi.mock("electron", () => ({
+  safeStorage: {
+    isEncryptionAvailable: () => false,
+    encryptString: (value: string) => Buffer.from(value),
+    decryptString: (value: Buffer) => value.toString(),
+  },
+}));
 vi.mock("electron-store", async () => {
   const { default: RealStore } = await vi.importActual<typeof import("electron-store")>("electron-store");
   return {
@@ -61,4 +69,59 @@ describe("instance persistence with the installed electron-store", () => {
     expect(() => Reflect.apply(db.upsertInstance, undefined, [{ ...instance, iconUrl: null }])).toThrow();
     expect(readFileSync(db.store.path, "utf8")).toBe(before);
   });
+});
+
+it("reconnects a legacy Bluesky user in place and preserves other account and timeline data", async () => {
+  const db = await import("./db");
+  const instance = db.upsertInstance({ type: "bluesky", name: "Bluesky", url: "https://pds.example" });
+  const did = "did:web:legacy.example";
+  const other = { id: "other", instanceId: "other-instance", name: "Other", token: "fixture-token", avatarUrl: "" };
+  const account = {
+    ...other,
+    id: "saved",
+    name: "legacy.example",
+    instanceId: instance.id,
+    blueskySession: { did, handle: "legacy.example", accessJwt: "legacy" },
+  };
+  db.store.set("users", [other, account as unknown as User]);
+  db.store.set("timelines", [
+    {
+      id: "home",
+      userId: account.id,
+      channel: "bluesky:homeTimeline",
+      options: {},
+      available: true,
+      updateInterval: 60_000,
+    },
+  ]);
+  const timelines = db.getTimelineAll();
+  const session = {
+    dpopJwk: { kty: "EC", crv: "P-256", x: "x", y: "y", d: "d" },
+    authMethod: { method: "none" },
+    tokenSet: {
+      sub: did,
+      aud: "https://pds.example",
+      iss: "https://auth.example",
+      scope: "atproto",
+      token_type: "DPoP",
+      access_token: "fixture-access",
+      refresh_token: "fixture-refresh",
+    },
+  } satisfies NodeSavedSession;
+
+  expect(db.getBlueskyAccountDid(account.id)).toBe(did);
+  const before = readFileSync(db.store.path, "utf8");
+  expect(() =>
+    db.saveBlueskyReconnection(account.id, {
+      ...session,
+      tokenSet: { ...session.tokenSet, sub: "did:web:other.example" },
+    }),
+  ).toThrow();
+  expect(readFileSync(db.store.path, "utf8")).toBe(before);
+
+  const metadata = db.saveBlueskyReconnection(account.id, session);
+  expect(db.store.get("users")).toEqual([other, { ...account, blueskySession: metadata }]);
+  expect(db.getTimelineAll()).toEqual(timelines);
+  expect(metadata).not.toHaveProperty("accessJwt");
+  expect(db.getBlueskyOAuthSession(did)).toMatchObject(session);
 });

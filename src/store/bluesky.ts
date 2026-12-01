@@ -5,9 +5,11 @@ import { useTimelineStore } from "./timeline";
 import { ipcInvoke } from "@/utils/ipc";
 import type { AppBskyFeedDefs, AppBskyNotificationListNotifications } from "@atproto/api";
 import type { ChannelName } from "@shared/types/store";
-import { computed, reactive } from "vue";
+import { computed, reactive, ref } from "vue";
 import type { User } from "@shared/types/store";
 import type { ApiInvokeResult } from "@shared/types/ipc";
+import { BLUESKY_RECONNECT_REQUIRED } from "@shared/bluesky-oauth";
+import { summarizeDiagnosticError } from "@shared/diagnostics";
 import type { BlueskyFeedPost } from "@/types/bluesky";
 import {
   extractRepostReason,
@@ -47,12 +49,63 @@ export const useBlueskyStore = defineStore("bluesky", () => {
   const locallyInsertedPostIds = new Map<string, number>();
   const pendingReposts = reactive(new Set<string>());
   const repostRecords = reactive(new Map<string, string | null>());
+  const reconnectRequired = reactive(new Set<string>());
+  const failedReconnects = reactive(new Set<string>());
+  const reconnectingUserId = ref<string>();
 
   const repostKey = ({ userId, postUri }: { userId: string; postUri: string }) => `${userId}:${postUri}`;
   const isRepostPending = (target: { userId: string; postUri: string }) => pendingReposts.has(repostKey(target));
   const repostUriFor = (target: { userId: string; postUri: string }) => repostRecords.get(repostKey(target));
   const isSameAccount = (userId: string, did: string) =>
     store.$state.users.find((user) => user.id === userId)?.blueskySession?.did === did;
+
+  const needsReconnect = (user: User) => !user.blueskySession?.did || reconnectRequired.has(user.id);
+  const reconnectFailed = (userId: string) => failedReconnects.has(userId);
+
+  // Ignore responses for the previous authorization once a reconnect has succeeded.
+  const isCurrentSession = (userId: string, session: NonNullable<User["blueskySession"]>) =>
+    store.users.find((user) => user.id === userId)?.blueskySession === session;
+
+  const markReconnectRequired = (userId: string, result: ApiInvokeResult<unknown>) => {
+    if (result.ok || result.error.code !== BLUESKY_RECONNECT_REQUIRED) return false;
+    reconnectRequired.add(userId);
+    return true;
+  };
+
+  const checkSession = async (user: User) => {
+    const session = user.blueskySession;
+    if (!session?.did || needsReconnect(user) || reconnectingUserId.value === user.id) return;
+    try {
+      const result = await ipcInvoke("api", { method: "bluesky:checkSession", did: session.did });
+      if (isCurrentSession(user.id, session)) markReconnectRequired(user.id, result);
+    } catch (error) {
+      console.warn("Bluesky session check failed", summarizeDiagnosticError(error));
+    }
+  };
+
+  const reconnect = async (userId: string) => {
+    if (reconnectingUserId.value) return false;
+    reconnectingUserId.value = userId;
+    failedReconnects.delete(userId);
+    try {
+      const result: ApiInvokeResult<NonNullable<User["blueskySession"]>> = await ipcInvoke("api", {
+        method: "bluesky:reconnect",
+        userId,
+      });
+      if (!result.ok) throw result.error;
+      const user = store.users.find((candidate) => candidate.id === userId);
+      if (!user) return false;
+      user.blueskySession = result.data;
+      reconnectRequired.delete(userId);
+      return true;
+    } catch (error) {
+      failedReconnects.add(userId);
+      console.warn("Bluesky reconnection failed", summarizeDiagnosticError(error));
+      return false;
+    } finally {
+      reconnectingUserId.value = undefined;
+    }
+  };
 
   /** Keep notification actions in sync with newly fetched authenticated post views. */
   const syncRepostRecords = (posts: AppBskyFeedDefs.FeedViewPost[]) => {
@@ -352,23 +405,23 @@ export const useBlueskyStore = defineStore("bluesky", () => {
 
   const fetchPosts = async () => {
     const timeline = getTimelineStore();
+    const user = timeline.currentUser;
     const request = captureTimelineRequest(store, timeline);
-    if (!timeline.current || !timeline.currentUser || !timeline.currentInstance) {
+    if (!timeline.current || !user || !timeline.currentInstance) {
       throw new Error("ユーザーが見つかりませんでした");
     }
 
-    if (!timeline.currentUser.blueskySession) {
-      throw new Error("Blueskyセッション情報が見つかりませんでした");
-    }
+    const session = user.blueskySession;
+    if (!session?.did || needsReconnect(user) || reconnectingUserId.value === user.id) return;
     const targetId = timeline.current.id;
     const targetChannel = timeline.current.channel;
 
     const result = await ipcInvoke("api", {
       method: methodOfChannel[timeline.current.channel],
-      did: timeline.currentUser.blueskySession.did,
+      did: session.did,
       limit: 40,
     });
-    if (!request.isValid()) return;
+    if (!request.isValid() || !isCurrentSession(user.id, session) || markReconnectRequired(user.id, result)) return;
     const data = unwrapApiResult(result, `${timeline.currentInstance?.name}のタイムラインを取得できませんでした`);
     if (!data) return;
     if (timeline.current?.id !== targetId || timeline.current.channel !== targetChannel) return;
@@ -387,16 +440,19 @@ export const useBlueskyStore = defineStore("bluesky", () => {
 
   const fetchOlderPosts = async (channel: ChannelName) => {
     const timeline = getTimelineStore();
+    const user = timeline.currentUser;
+    const session = user?.blueskySession;
     const request = captureTimelineRequest(store, timeline);
-    if (!request.isCurrent() || timeline.current?.channel !== channel) return;
+    if (!user || !session?.did || !request.isCurrent() || timeline.current?.channel !== channel) return;
+    if (needsReconnect(user) || reconnectingUserId.value === user.id) return;
 
     const result = await ipcInvoke("api", {
       method: methodOfChannel[channel],
-      did: timeline.currentUser?.blueskySession?.did,
+      did: session.did,
       limit: 20,
       cursor: timeline.current?.bluesky?.cursor,
     });
-    if (!request.isCurrent()) return;
+    if (!request.isCurrent() || !isCurrentSession(user.id, session) || markReconnectRequired(user.id, result)) return;
     const data = unwrapApiResult(result, `${timeline.currentInstance?.name}の古いタイムラインを取得できませんでした`);
     if (!data) return;
 
@@ -657,6 +713,11 @@ export const useBlueskyStore = defineStore("bluesky", () => {
   };
 
   return {
+    checkSession,
+    needsReconnect,
+    reconnect,
+    reconnectFailed,
+    reconnectingUserId,
     fetchPosts,
     fetchOlderPosts,
     setCursor,

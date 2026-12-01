@@ -60,6 +60,17 @@ const mastodonStore = useMastodonStore();
 const misskeyStore = useMisskeyStore();
 const blueskyStore = useBlueskyStore();
 
+const blueskyReconnectUser = computed(() => {
+  const user = timelineStore.currentUser;
+  if (timelineStore.currentInstance?.type === "bluesky" && user && blueskyStore.needsReconnect(user)) return user;
+});
+
+const reconnectBlueskyTimeline = async (userId: string) => {
+  if ((await blueskyStore.reconnect(userId)) && timelineStore.currentUser?.id === userId) {
+    await timelineStore.fetchInitialPosts();
+  }
+};
+
 // Composables
 const { scrollPosition, hazeSettings, scrollState, platformData } = useTimelineState();
 const READ_INTERSECTION_RATIO = 0.3;
@@ -584,8 +595,28 @@ onBeforeUnmount(() => {
 <template>
   <div class="page-container" :class="{ haze: isHazeMode }" :style="timelineStyle">
     <TimelineHeader v-show="!isHazeMode && !currentThread" class="header" />
-    <div class="dote-timeline-container" v-if="store.errors.length && !currentThread">
+    <div class="dote-timeline-container" v-if="(store.errors.length || blueskyReconnectUser) && !currentThread">
       <div class="dote-post-list">
+        <ErrorPost
+          v-if="blueskyReconnectUser"
+          class="post-item"
+          :error="{
+            message: blueskyStore.reconnectFailed(blueskyReconnectUser.id)
+              ? 'Blueskyに再接続できませんでした。再度お試しください。'
+              : 'Blueskyアカウントの再接続が必要です',
+          }"
+        >
+          <template #actions>
+            <button
+              class="nn-button size-small action"
+              type="button"
+              :disabled="Boolean(blueskyStore.reconnectingUserId)"
+              @click="reconnectBlueskyTimeline(blueskyReconnectUser.id)"
+            >
+              {{ blueskyStore.reconnectingUserId === blueskyReconnectUser.id ? "認証中…" : "再接続" }}
+            </button>
+          </template>
+        </ErrorPost>
         <ErrorPost class="post-item" v-for="(error, index) in store.errors" :error="{ ...error, index }" />
       </div>
     </div>
@@ -717,9 +748,11 @@ onBeforeUnmount(() => {
       <MisskeyAdCarousel v-if="ads.length" :items="ads" />
       <DoteKiraKiraLoading
         class="timeline-loading"
-        v-if="!timelineStore.current?.posts?.length && !timelineStore.current?.notifications.length"
+        v-if="
+          !blueskyReconnectUser && !timelineStore.current?.posts?.length && !timelineStore.current?.notifications.length
+        "
       />
-      <ReadMore v-if="!isHazeMode && canReadMore" />
+      <ReadMore v-if="!blueskyReconnectUser && !isHazeMode && canReadMore" />
     </div>
     <ScrollToTop v-if="!currentThread" :visible="canScrollToTop" @scrollToTop="scrollToTop" />
     <PostThreadView

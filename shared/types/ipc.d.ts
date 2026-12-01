@@ -3,6 +3,7 @@ export type ApiErrorType = "http" | "network" | "parse" | "unknown";
 export type ApiErrorPayload = {
   type: ApiErrorType;
   message: string;
+  code?: string;
   status?: number;
   url?: string;
   bodyPreview?: string;

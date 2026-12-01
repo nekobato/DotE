@@ -497,16 +497,17 @@ const decryptJson = <T>(encoded: string): T => {
   return JSON.parse(decrypted) as T;
 };
 
+const encodeBlueskySession = (session: NodeSavedSession) =>
+  encryptJson({ ...session, updatedAt: new Date().toISOString() } satisfies PersistedBlueskySession);
+
 export const setBlueskyOAuthSession = (did: string, session: NodeSavedSession) => {
   if (!did) throw new Error("did is required");
-  const storeValue: PersistedBlueskySession = {
-    ...session,
-    updatedAt: new Date().toISOString(),
-  };
-  const encoded = encryptJson(storeValue);
   const all = store.get("blueskySessions");
-  store.set("blueskySessions", { ...all, [did]: encoded });
+  store.set("blueskySessions", { ...all, [did]: encodeBlueskySession(session) });
 };
+
+export const hasBlueskyOAuthSession = (did: string) =>
+  Object.prototype.hasOwnProperty.call(store.get("blueskySessions"), did);
 
 export const getBlueskyOAuthSession = (did: string): PersistedBlueskySession | undefined => {
   if (!did) throw new Error("did is required");
@@ -520,6 +521,41 @@ export const deleteBlueskyOAuthSession = (did: string) => {
   const sessions = { ...store.get("blueskySessions") };
   delete sessions[did];
   store.set("blueskySessions", sessions);
+};
+
+const getBlueskyAccount = (id: string) => {
+  const user = store.get("users").find((candidate) => candidate.id === id);
+  const instance = store.get("instances").find((candidate) => candidate.id === user?.instanceId);
+  if (instance?.type !== "bluesky" || !user?.blueskySession?.did) {
+    throw new Error("Blueskyの再接続に必要なアカウント情報が見つかりませんでした");
+  }
+  return { did: user.blueskySession.did, handle: user.blueskySession.handle || user.name };
+};
+
+// Read the DID in the main process, including on accounts that still have legacy JWT metadata.
+export const getBlueskyAccountDid = (id: string) => getBlueskyAccount(id).did;
+
+export const saveBlueskyReconnection = (id: string, session: NodeSavedSession) => {
+  const { did, handle } = getBlueskyAccount(id);
+  const tokens = session.tokenSet;
+  if (tokens.sub !== did) throw new Error("再接続するアカウントが一致しません");
+
+  const blueskySession = {
+    did,
+    handle,
+    pdsUrl: tokens.aud,
+    authorizationServer: tokens.iss,
+    scope: tokens.scope,
+    tokenType: tokens.token_type,
+    expiresAt: tokens.expires_at,
+    active: true,
+  } satisfies NonNullable<User["blueskySession"]>;
+
+  store.set({
+    users: store.get("users").map((user) => (user.id === id ? { ...user, blueskySession } : user)),
+    blueskySessions: { ...store.get("blueskySessions"), [did]: encodeBlueskySession(session) },
+  });
+  return blueskySession;
 };
 
 // Setting

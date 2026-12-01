@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { useStore } from "@/store";
+import { useBlueskyStore } from "@/store/bluesky";
 import { NewUser, useUsersStore } from "@/store/users";
 import { Icon } from "@iconify/vue";
-import { ref } from "vue";
+import { ref, watch } from "vue";
 import { ElAvatar, ElRadioButton, ElRadioGroup } from "element-plus";
 import type { User } from "@shared/types/store";
 import AddAccountMisskey from "./AddAccountMisskey.vue";
@@ -12,6 +13,7 @@ import InstanceIcon from "../InstanceIcon.vue";
 
 const store = useStore();
 const usersStore = useUsersStore();
+const blueskyStore = useBlueskyStore();
 
 const state = ref({
   actions: {
@@ -47,6 +49,14 @@ const getInstanceFromUser = (user: User) => {
   return store.instances?.find((i) => i.id === user.instanceId);
 };
 
+const isBlueskyUser = (user: User) => getInstanceFromUser(user)?.type === "bluesky";
+
+watch(
+  () => store.users.filter(isBlueskyUser),
+  (users) => users.forEach((user) => void blueskyStore.checkSession(user)),
+  { immediate: true },
+);
+
 const startAddAccount = () => {
   newAccountInstanceType.value = "misskey";
 };
@@ -75,8 +85,20 @@ const closeAddAccount = () => {
         <div class="content">
           <span class="nickname">{{ user.name }}</span>
           <span class="instance">@{{ usersStore.findInstance(user.instanceId)?.url.replace("https://", "") }}</span>
+          <p v-if="blueskyStore.reconnectFailed(user.id)" class="reconnect-error" role="alert">
+            再接続できませんでした。再度お試しください。
+          </p>
         </div>
         <div class="actions">
+          <button
+            v-if="isBlueskyUser(user) && blueskyStore.needsReconnect(user)"
+            class="nn-button size-small action"
+            type="button"
+            :disabled="Boolean(blueskyStore.reconnectingUserId)"
+            @click="blueskyStore.reconnect(user.id)"
+          >
+            {{ blueskyStore.reconnectingUserId === user.id ? "認証中…" : "再接続" }}
+          </button>
           <button
             class="nn-button size-small action"
             @click="startDeleteAccount(user.id)"
@@ -166,6 +188,11 @@ const closeAddAccount = () => {
 .add-account-hint {
   margin-left: 8px;
   color: var(--color-text-caption);
+  font-size: var(--font-size-12);
+}
+.reconnect-error {
+  margin: 4px 0 0;
+  color: var(--color-text-subtitle);
   font-size: var(--font-size-12);
 }
 </style>

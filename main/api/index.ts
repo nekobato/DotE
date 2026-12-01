@@ -2,7 +2,7 @@ import * as misskeyRequest from "./misskey";
 import * as misskeyNoteManagement from "./misskey-note-management";
 import * as mastodonRequest from "./mastodon";
 import * as blueskyRequest from "./bluesky";
-import { blueskyStartOAuth } from "./bluesky-oauth";
+import { blueskyReconnect, blueskyStartOAuth } from "./bluesky-oauth";
 
 export const apiRequest = {
   ["misskey:checkMiAuth"]: misskeyRequest.misskeyCheckMiAuth,
@@ -68,6 +68,8 @@ export const apiRequest = {
   ["mastodon:getList"]: mastodonRequest.mastodonGetList,
 
   ["bluesky:startOAuth"]: blueskyStartOAuth,
+  ["bluesky:reconnect"]: blueskyReconnect,
+  ["bluesky:checkSession"]: blueskyRequest.blueskyCheckSession,
   ["bluesky:getProfile"]: blueskyRequest.blueskyGetProfile,
   ["bluesky:getTimeline"]: blueskyRequest.blueskyGetTimeline,
   ["bluesky:getNotifications"]: blueskyRequest.blueskyGetNotifications,

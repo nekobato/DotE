@@ -8,6 +8,12 @@ import { deleteBlueskyOAuthSession, getBlueskyOAuthSession, setBlueskyOAuthSessi
 
 const stateMap = new Map<string, NodeSavedState>();
 
+export const findBlueskyOAuthState = (appState: string) => {
+  for (const [key, state] of stateMap) {
+    if (state.appState === appState) return key;
+  }
+};
+
 export const blueskyStateStore: NodeSavedStateStore = {
   async set(key: string, value: NodeSavedState) {
     stateMap.set(key, value);
