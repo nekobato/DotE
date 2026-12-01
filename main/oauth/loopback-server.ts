@@ -5,9 +5,11 @@ export class LoopbackServerError extends Error {}
 
 export const waitForOAuthCallback = (
   redirectUri: string,
-  signal?: AbortSignal,
+  state: string,
+  signal: AbortSignal,
 ): Promise<URLSearchParams> => {
   return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
     const target = new URL(redirectUri);
     if (target.protocol !== "http:") {
       reject(new LoopbackServerError("Redirect URI must use http scheme"));
@@ -26,6 +28,11 @@ export const waitForOAuthCallback = (
         res.end();
         return;
       }
+      if (requestUrl.searchParams.get("state") !== state) {
+        res.writeHead(400);
+        res.end();
+        return;
+      }
 
       const content = Buffer.from(
         "<html><body><h1>Authentication Complete</h1><p>You may close this window.</p></body></html>",
@@ -37,41 +44,28 @@ export const waitForOAuthCallback = (
       });
       res.end(content);
 
+      cleanup();
       resolve(requestUrl.searchParams);
-
-      process.nextTick(() => {
-        server.close();
-      });
     });
 
     server.on("error", (err) => {
+      cleanup();
       reject(err);
     });
 
     const cleanup = () => {
+      signal.removeEventListener("abort", onAbort);
       server.close();
     };
 
-    if (signal) {
-      if (signal.aborted) {
-        cleanup();
-        reject(signal.reason ?? new Error("OAuth flow aborted"));
-        return;
-      }
-      signal.addEventListener(
-        "abort",
-        () => {
-          cleanup();
-          reject(signal.reason ?? new Error("OAuth flow aborted"));
-        },
-        { once: true },
-      );
-    }
+    const onAbort = () => {
+      cleanup();
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
 
     const port = target.port ? Number(target.port) : 80;
 
-    server.listen({ host: target.hostname, port }, () => {
-      // server ready
-    });
+    server.listen({ host: target.hostname, port });
   });
 };

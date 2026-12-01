@@ -1,15 +1,16 @@
-import { Agent, AppBskyFeedGetPostThread, AppBskyRichtextFacet, BlobRef, RichText } from "@atproto/api";
+import { Agent, AppBskyFeedGetPostThread, AppBskyRichtextFacet, BlobRef, RichText, XRPCError } from "@atproto/api";
 import type {
   AppBskyEmbedImages,
   AppBskyEmbedRecord,
   AppBskyEmbedRecordWithMedia,
   AppBskyFeedPost,
 } from "@atproto/api";
-import type { OAuthSession } from "@atproto/oauth-client";
+import { isExpectedSessionError, type OAuthSession } from "@atproto/oauth-client";
 import { createBlueskyAgent } from "../oauth/agent";
-import { getBlueskyOAuthClient } from "../oauth/client";
+import { getBlueskyOAuthClient, hasBlueskyOAuthSession } from "../oauth/client";
 import { ApiError, resolveUploadFileData } from "./helpers";
 import { normalizeBlueskyPostLanguages } from "../../shared/bluesky-post-languages";
+import { BLUESKY_RECONNECT_REQUIRED } from "../../shared/bluesky-oauth";
 
 const BLUESKY_IMAGE_MAX_COUNT = 4;
 const BLUESKY_IMAGE_MAX_BYTES = 1_000_000;
@@ -49,16 +50,39 @@ type BlueskyRecordEmbed = AppBskyEmbedRecord.Main & {
   $type: "app.bsky.embed.record";
 };
 
+const reconnectRequired = () => {
+  const message = "Blueskyアカウントの再接続が必要です";
+  return new ApiError(message, { type: "http", status: 401, message, code: BLUESKY_RECONNECT_REQUIRED });
+};
+
 const restoreSession = async (did: string, refresh: boolean | "auto" = "auto"): Promise<OAuthSession> => {
   if (!did) throw new Error("Bluesky DID is required");
   const client = await getBlueskyOAuthClient();
-  return client.restore(did, refresh);
+  try {
+    return await client.restore(did, refresh);
+  } catch (error) {
+    if (isExpectedSessionError(error) && !(error instanceof TypeError)) throw reconnectRequired();
+    throw error;
+  }
 };
 
 const withAgent = async <T>(did: string, fn: (agent: Agent, session: OAuthSession) => Promise<T>): Promise<T> => {
   const session = await restoreSession(did);
   const agent = createBlueskyAgent(session);
-  return fn(agent, session);
+  try {
+    return await fn(agent, session);
+  } catch (error) {
+    if (error instanceof XRPCError && error.status === 401) {
+      const challenge = error.headers?.["www-authenticate"];
+      // The SDK can return the original 401 when a refresh fails temporarily.
+      if (!challenge?.includes('error="invalid_token"') || !hasBlueskyOAuthSession(did)) throw reconnectRequired();
+    }
+    throw error;
+  }
+};
+
+export const blueskyCheckSession = async ({ did }: { did: string }) => {
+  await restoreSession(did);
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> => {

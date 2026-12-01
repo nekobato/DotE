@@ -1,27 +1,27 @@
 <script setup lang="ts">
 import { useStore, type ErrorItem } from "@/store";
 import { Icon } from "@iconify/vue";
-import { onMounted } from "vue";
+import { onBeforeUnmount, onMounted } from "vue";
 import { type PropType } from "vue";
 
 const store = useStore();
 
 const props = defineProps({
   error: {
-    type: Object as PropType<ErrorItem & { index: number }>,
+    type: Object as PropType<ErrorItem & { index?: number }>,
     required: true,
   },
 });
 
-const deleteError = (index: number) => {
-  store.$state.errors.splice(index, 1);
+const deleteError = () => {
+  if (props.error.index !== undefined) store.$state.errors.splice(props.error.index, 1);
 };
 
+let dismissTimer: ReturnType<typeof setTimeout> | undefined;
 onMounted(() => {
-  setTimeout(() => {
-    deleteError(props.error.index);
-  }, 5000);
+  if (props.error.index !== undefined) dismissTimer = setTimeout(deleteError, 5000);
 });
+onBeforeUnmount(() => clearTimeout(dismissTimer));
 </script>
 
 <template>
@@ -29,11 +29,18 @@ onMounted(() => {
     <div class="icon">
       <Icon icon="mingcute:alert-fill" class="nn-icon size-small" />
     </div>
-    <p class="error-body">
+    <p class="error-body" role="alert">
       {{ props.error.message }}
     </p>
     <div class="actions">
-      <button class="nn-button action" @click="deleteError(props.error.index)">
+      <slot name="actions" />
+      <button
+        v-if="props.error.index !== undefined"
+        class="nn-button action"
+        type="button"
+        aria-label="エラーを閉じる"
+        @click="deleteError"
+      >
         <Icon class="nn-icon size-xsmall" icon="mingcute:close-line" />
       </button>
     </div>
@@ -44,7 +51,7 @@ onMounted(() => {
 .dote-error-post {
   display: flex;
   align-items: center;
-  height: 56px;
+  min-height: 56px;
   margin-bottom: 8px;
   padding: 8px;
   color: var(--dote-text-color);

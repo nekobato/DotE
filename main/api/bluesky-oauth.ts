@@ -1,12 +1,17 @@
 import { shell } from "electron";
 import crypto from "node:crypto";
 import type { AppBskyActorGetProfile } from "@atproto/api";
-import { oauthRedirectUriSchema } from "@atproto/oauth-client";
-import { getBlueskyOAuthClient, getBlueskyOAuthEnvironment } from "../oauth/client";
+import { oauthRedirectUriSchema, type OAuthClient } from "@atproto/oauth-client";
+import type { NodeSavedSession } from "@atproto/oauth-client-node";
+import { createBlueskyOAuthClient, getBlueskyOAuthClient, getBlueskyOAuthEnvironment } from "../oauth/client";
 import { waitForOAuthCallback } from "../oauth/callback-router";
 import { createBlueskyAgent } from "../oauth/agent";
+import { blueskyStateStore, findBlueskyOAuthState } from "../oauth/store";
+import { getBlueskyAccountDid, saveBlueskyReconnection } from "../db";
 
 const DEFAULT_BSKY_INSTANCE_URL = "https://bsky.social";
+const BLUESKY_OAUTH_TIMEOUT_MS = 5 * 60 * 1000;
+let isAuthorizing = false;
 
 const normalizeInstanceUrl = (value?: string): string | undefined => {
   if (!value) return undefined;
@@ -47,6 +52,45 @@ export type BlueskyOAuthLoginParams = {
   scope?: string;
 };
 
+const authorizeInBrowser = async (client: OAuthClient, identifier: string, redirectUri: string, scope: string) => {
+  const redirect = oauthRedirectUriSchema.safeParse(redirectUri);
+  if (!redirect.success) throw new Error("Bluesky OAuth redirect URI is invalid");
+  if (isAuthorizing) throw new Error("Blueskyのブラウザ認証が進行中です");
+
+  isAuthorizing = true;
+  const state = crypto.randomUUID();
+  const controller = new AbortController();
+  const timeout = setTimeout(
+    () => controller.abort(new Error("Blueskyの認証がタイムアウトしました")),
+    BLUESKY_OAUTH_TIMEOUT_MS,
+  );
+
+  try {
+    const authorizeUrl = await client.authorize(identifier, {
+      state,
+      redirect_uri: redirect.data,
+      scope,
+      signal: controller.signal,
+    });
+    const callbackState = findBlueskyOAuthState(state);
+    if (!callbackState) throw new Error("Bluesky OAuth authorization state is missing");
+
+    const [params] = await Promise.all([
+      waitForOAuthCallback(redirect.data, callbackState, controller.signal),
+      shell.openExternal(authorizeUrl.toString()),
+    ]);
+    const { session, state: returnedState } = await client.callback(params, { redirect_uri: redirect.data });
+    if (returnedState !== state) throw new Error("State mismatch detected during Bluesky OAuth callback");
+    return session;
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
+    const callbackState = findBlueskyOAuthState(state);
+    if (callbackState) await blueskyStateStore.del(callbackState);
+    isAuthorizing = false;
+  }
+};
+
 export const blueskyStartOAuth = async ({
   handle,
   instanceUrl,
@@ -62,46 +106,9 @@ export const blueskyStartOAuth = async ({
 
   const env = getBlueskyOAuthEnvironment();
   const resolvedClientId = clientId ?? env.clientId;
-
-  const redirectUriCandidate = redirectUri ?? env.redirectUri;
-  const redirectUriParseResult = oauthRedirectUriSchema.safeParse(redirectUriCandidate);
-  if (!redirectUriParseResult.success) {
-    throw new Error("Bluesky OAuth redirect URI is invalid");
-  }
-  const resolvedRedirectUri = redirectUriParseResult.data;
   const resolvedScope = scope ?? env.scope;
-
-  if (!resolvedClientId) {
-    throw new Error("Bluesky OAuth clientId is not configured");
-  }
-
-  if (!resolvedRedirectUri) {
-    throw new Error("Bluesky OAuth redirect URI is not configured");
-  }
-
   const client = await getBlueskyOAuthClient(resolvedClientId);
-
-  const state = crypto.randomUUID();
-  const abortController = new AbortController();
-
-  const authorizeUrl = await client.authorize(handle, {
-    state,
-    redirect_uri: resolvedRedirectUri,
-    scope: resolvedScope,
-  });
-
-  await shell.openExternal(authorizeUrl.toString());
-
-  const params = await waitForOAuthCallback(resolvedRedirectUri, abortController.signal);
-
-  const { session, state: returnedState } = await client.callback(params, {
-    redirect_uri: resolvedRedirectUri,
-  });
-
-  if (returnedState && returnedState !== state) {
-    throw new Error("State mismatch detected during Bluesky OAuth callback");
-  }
-
+  const session = await authorizeInBrowser(client, handle, redirectUri ?? env.redirectUri, resolvedScope);
   const tokenInfo = await session.getTokenInfo();
 
   const agent = createBlueskyAgent(session);
@@ -130,4 +137,35 @@ export const blueskyStartOAuth = async ({
       active: true,
     },
   };
+};
+
+export const blueskyReconnect = async ({ userId }: { userId: string }) => {
+  const did = getBlueskyAccountDid(userId);
+  const { redirectUri, scope } = getBlueskyOAuthEnvironment();
+  const { clientMetadata } = await getBlueskyOAuthClient();
+  let pendingSession: NodeSavedSession | undefined;
+
+  // The SDK replaces any existing session for the authorized DID during callback.
+  // Stage the result so selecting another account cannot revoke or overwrite its session.
+  const client = createBlueskyOAuthClient(clientMetadata, {
+    async get(sub) {
+      return sub === did ? pendingSession : undefined;
+    },
+    async set(sub, session) {
+      if (sub !== did) throw new Error("再接続するアカウントが一致しません");
+      pendingSession = session;
+    },
+    async del(sub) {
+      if (sub === did) pendingSession = undefined;
+    },
+  });
+
+  try {
+    const session = await authorizeInBrowser(client, did, redirectUri, scope);
+    if (session.did !== did || !pendingSession) throw new Error("再接続するアカウントが一致しません");
+    return saveBlueskyReconnection(userId, pendingSession);
+  } catch (error) {
+    if (pendingSession) await client.revoke(did).catch(() => {});
+    throw error;
+  }
 };

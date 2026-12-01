@@ -6,11 +6,13 @@ import {
   TokenRevokedError,
   type Session,
 } from "@atproto/oauth-client";
-import { NodeOAuthClient } from "@atproto/oauth-client-node";
+import { NodeOAuthClient, type NodeOAuthClientOptions, type NodeSavedSessionStore } from "@atproto/oauth-client-node";
 import log from "electron-log";
 import { blueskySessionStore, blueskyStateStore } from "./store";
 import { getBlueskyLoopbackRedirectUri, getBlueskyOAuthConfig } from "../db";
 import { blueskyOAuthFetch } from "./fetch";
+
+export { hasBlueskyOAuthSession } from "../db";
 
 let cachedClient: NodeOAuthClient | null = null;
 let cachedClientId: string | null = null;
@@ -145,6 +147,23 @@ const logBlueskyOAuthSessionDeleted = (sub: string, cause: unknown): void => {
   console.warn("[oauth][bluesky] session deleted", payload);
 };
 
+export const createBlueskyOAuthClient = (
+  clientMetadata: NodeOAuthClientOptions["clientMetadata"],
+  sessionStore: NodeSavedSessionStore = blueskySessionStore,
+) =>
+  new NodeOAuthClient({
+    clientMetadata,
+    fetch: blueskyOAuthFetch,
+    stateStore: blueskyStateStore,
+    sessionStore,
+    requestLock: requestLocalLock,
+    allowHttp: true,
+    ...(sessionStore === blueskySessionStore && {
+      onSessionUpdated: logBlueskyOAuthSessionUpdated,
+      onSessionDeleted: logBlueskyOAuthSessionDeleted,
+    }),
+  });
+
 export const getBlueskyOAuthClient = async (clientId?: string): Promise<NodeOAuthClient> => {
   const resolvedClientId = clientId ?? getBlueskyOAuthEnvironment().clientId;
   if (!resolvedClientId) {
@@ -162,16 +181,7 @@ export const getBlueskyOAuthClient = async (clientId?: string): Promise<NodeOAut
       clientId: validatedClientId,
       fetch: blueskyOAuthFetch,
     });
-    cachedClient = new NodeOAuthClient({
-      clientMetadata,
-      fetch: blueskyOAuthFetch,
-      stateStore: blueskyStateStore,
-      sessionStore: blueskySessionStore,
-      requestLock: requestLocalLock,
-      allowHttp: true,
-      onSessionUpdated: logBlueskyOAuthSessionUpdated,
-      onSessionDeleted: logBlueskyOAuthSessionDeleted,
-    });
+    cachedClient = createBlueskyOAuthClient(clientMetadata);
     cachedClientId = validatedClientId;
   }
 

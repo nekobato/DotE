@@ -3,6 +3,7 @@ import { createPinia, setActivePinia } from "pinia";
 import type { AppBskyFeedDefs } from "@atproto/api";
 import type { BlueskyFeedPost } from "@/types/bluesky";
 import type { InstanceStore, User } from "@shared/types/store";
+import { BLUESKY_RECONNECT_REQUIRED } from "@shared/bluesky-oauth";
 import { useStore, type TimelineStore } from ".";
 import { useBlueskyStore } from "./bluesky";
 import { useTimelineStore } from "./timeline";
@@ -104,6 +105,85 @@ beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
 afterEach(() => vi.restoreAllMocks());
+
+describe("Bluesky reconnection", () => {
+  const expired = { ok: false, error: { type: "http", status: 401, code: BLUESKY_RECONNECT_REQUIRED } };
+
+  it("marks only the timeline account for reconnect and stops polling it until reauthorized", async () => {
+    const { root, bluesky, timeline } = setup();
+    invoke.mockResolvedValueOnce(expired);
+
+    await timeline.fetchInitialPosts();
+    await timeline.fetchInitialPosts();
+
+    expect(bluesky.needsReconnect(root.users[0])).toBe(true);
+    expect(bluesky.needsReconnect(root.users[1])).toBe(false);
+    expect(root.errors).toEqual([]);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("api", {
+      method: "bluesky:getTimeline",
+      did: "did:plc:alice",
+      limit: 40,
+    });
+  });
+
+  it("preserves generic timeline errors and leaves connectivity failures eligible for retry", async () => {
+    const { root, bluesky, timeline } = setup();
+    invoke.mockResolvedValueOnce(failure);
+
+    await timeline.fetchInitialPosts();
+
+    expect(bluesky.needsReconnect(root.users[0])).toBe(false);
+    expect(root.errors).toEqual([{ message: "Blueskyのタイムラインを取得できませんでした" }]);
+  });
+
+  it("detects a disconnected account from settings and updates the same account after retry", async () => {
+    const { root, bluesky } = setup();
+    const alice = root.users[0];
+    invoke.mockResolvedValueOnce(expired);
+    await bluesky.checkSession(alice);
+    expect(bluesky.needsReconnect(alice)).toBe(true);
+
+    invoke.mockResolvedValueOnce(failure);
+    expect(await bluesky.reconnect(alice.id)).toBe(false);
+    expect(bluesky.needsReconnect(alice)).toBe(true);
+    expect(bluesky.reconnectFailed(alice.id)).toBe(true);
+
+    const newSession = { ...alice.blueskySession!, expiresAt: "2026-12-02T00:00:00.000Z" };
+    const authorization = deferred();
+    invoke.mockReturnValueOnce(authorization.promise);
+    const pending = bluesky.reconnect(alice.id);
+    expect(bluesky.reconnectingUserId).toBe(alice.id);
+    expect(await bluesky.reconnect(alice.id)).toBe(false);
+    authorization.resolve({ ok: true, data: newSession });
+    expect(await pending).toBe(true);
+
+    expect(invoke.mock.calls).toEqual([
+      ["api", { method: "bluesky:checkSession", did: "did:plc:alice" }],
+      ["api", { method: "bluesky:reconnect", userId: "alice" }],
+      ["api", { method: "bluesky:reconnect", userId: "alice" }],
+    ]);
+    expect(root.users.map((user) => user.id)).toEqual(["alice", "bob"]);
+    expect(root.timelines.map((entry) => entry.userId)).toEqual(["alice", "alice", "bob"]);
+    expect(alice.blueskySession).toEqual(newSession);
+    expect(bluesky.needsReconnect(alice)).toBe(false);
+    expect(bluesky.reconnectFailed(alice.id)).toBe(false);
+    expect(bluesky.reconnectingUserId).toBeUndefined();
+  });
+
+  it("ignores a delayed session check that predated successful reauthorization", async () => {
+    const { root, bluesky } = setup();
+    const check = deferred();
+    invoke
+      .mockReturnValueOnce(check.promise)
+      .mockResolvedValueOnce({ ok: true, data: { ...root.users[0].blueskySession } });
+    const checking = bluesky.checkSession(root.users[0]);
+
+    expect(await bluesky.reconnect("alice")).toBe(true);
+    check.resolve(expired);
+    await checking;
+    expect(bluesky.needsReconnect(root.users[0])).toBe(false);
+  });
+});
 
 describe("Bluesky native repost actions", () => {
   it("reposts immediately, updates every copy for the account, and inserts one activity", async () => {
