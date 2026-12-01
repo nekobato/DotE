@@ -4,7 +4,7 @@ import { openPostThreadKey, type OpenPostThread, type ThreadTarget } from "@/typ
 type ScrollPosition = {
   container: HTMLElement;
   top: number;
-  anchor?: { id: string; offset: number };
+  anchor?: { target: string | HTMLElement; offset: number };
 };
 
 type ThreadFrame = {
@@ -19,14 +19,21 @@ const getRows = (container: HTMLElement) =>
   container.querySelectorAll<HTMLElement>("[data-post-id], [data-notification-id]");
 const rowId = (row: HTMLElement) => row.dataset.postId ?? row.dataset.notificationId;
 
-const captureScroll = (container: HTMLElement, anchorToListRow: boolean): ScrollPosition => {
+const captureScroll = (container: HTMLElement, quoteTrigger: HTMLElement | null): ScrollPosition => {
   const position = { container, top: container.scrollTop };
-  if (!anchorToListRow) return position;
-
   const viewportTop = container.getBoundingClientRect().top;
+  if (quoteTrigger) {
+    return {
+      ...position,
+      anchor: { target: quoteTrigger, offset: quoteTrigger.getBoundingClientRect().top - viewportTop },
+    };
+  }
+
   const row = Array.from(getRows(container)).find((item) => item.getBoundingClientRect().bottom > viewportTop);
   const id = row && rowId(row);
-  return row && id ? { ...position, anchor: { id, offset: row.getBoundingClientRect().top - viewportTop } } : position;
+  return row && id
+    ? { ...position, anchor: { target: id, offset: row.getBoundingClientRect().top - viewportTop } }
+    : position;
 };
 
 const restoreScroll = (position?: ScrollPosition) => {
@@ -34,10 +41,11 @@ const restoreScroll = (position?: ScrollPosition) => {
   const { container, anchor } = position;
   let top = position.top;
   if (anchor) {
-    const row = Array.from(getRows(container)).find((item) => rowId(item) === anchor.id);
-    if (row) {
-      top =
-        container.scrollTop + row.getBoundingClientRect().top - container.getBoundingClientRect().top - anchor.offset;
+    const { target, offset } = anchor;
+    const element =
+      typeof target === "string" ? Array.from(getRows(container)).find((row) => rowId(row) === target) : target;
+    if (element && container.contains(element)) {
+      top = container.scrollTop + element.getBoundingClientRect().top - container.getBoundingClientRect().top - offset;
     }
   }
   container.scrollTo({ top, behavior: "instant" });
@@ -61,7 +69,7 @@ export const usePostThreadNavigation = (
       target,
       backLabel: parent ? "会話" : isNotifications() ? "通知" : "タイムライン",
       trigger,
-      scroll: container ? captureScroll(container, !parent) : undefined,
+      scroll: container ? captureScroll(container, parent ? trigger : null) : undefined,
     };
     threadFrames.value = [...threadFrames.value, frame];
   };
