@@ -645,7 +645,12 @@ export const mastodonGetStatus = async ({
   token: string;
   id: string;
 }) => {
-  const url = new URL(`/api/v1/statuses/${id}`, instanceUrl).toString();
+  return requestStatus(instanceUrl, token, id);
+};
+
+const requestStatus = (instanceUrl: string, token: string, id: string, suffix = "") => {
+  if (!id || id === "." || id === "..") throw new Error("Invalid Mastodon status ID");
+  const url = new URL(`/api/v1/statuses/${encodeURIComponent(id)}${suffix}`, instanceUrl).toString();
   return requestJson(url, {
     headers: {
       ...baseHeader,
@@ -653,6 +658,16 @@ export const mastodonGetStatus = async ({
     },
   });
 };
+
+export const mastodonGetStatusContext = ({
+  instanceUrl,
+  token,
+  id,
+}: {
+  instanceUrl: string;
+  token: string;
+  id: string;
+}) => requestStatus(instanceUrl, token, id, "/context");
 
 export const mastodonGetList = async ({ instanceUrl, token }: { instanceUrl: string; token: string }) => {
   const url = new URL(`/api/v1/lists`, instanceUrl).toString();

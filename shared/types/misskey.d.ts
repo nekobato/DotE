@@ -73,6 +73,8 @@ export interface MisskeyNoteProps extends MisskeyNoteBaseProps {
   post: MisskeyNote;
   showReactions?: boolean;
   showActions?: boolean;
+  showEmbeddedQuote?: boolean;
+  subscribeToUpdates?: boolean;
   canDelete?: boolean;
   theme?: "default";
 }

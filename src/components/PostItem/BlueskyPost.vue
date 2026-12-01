@@ -11,6 +11,7 @@ import {
 import { ipcSend } from "@/utils/ipc";
 import { resolveBlueskyPostUrl, resolveBlueskyProfileUrl } from "@/utils/blueskyWebUrl";
 import { resolvePostCreatedAt } from "@/utils/postDate";
+import { blueskyThreadTarget } from "@/utils/postThread";
 import { AppBskyFeedDefs } from "@atproto/api";
 import { Icon } from "@iconify/vue";
 import { computed, type PropType } from "vue";
@@ -40,6 +41,10 @@ const props = defineProps({
   },
   showActions: {
     type: Boolean as PropType<boolean>,
+    default: true,
+  },
+  showEmbeddedQuote: {
+    type: Boolean,
     default: true,
   },
   canDelete: {
@@ -84,7 +89,7 @@ const originAuthor = computed(() => {
   if (postType.value[0] === "repost") {
     return repostedBy.value;
   }
-  if (postType.value[0] === "quote") {
+  if (postType.value[0] === "quote" && props.showEmbeddedQuote) {
     return quotedRecord.value?.author;
   }
   return undefined;
@@ -100,6 +105,7 @@ const isReposted = computed(() => Boolean(repostRecordUri.value));
 const postAttachments = computed<Attachment[]>(() => extractBlueskyAttachments(props.post));
 
 const postCreatedAt = computed(() => resolvePostCreatedAt(props.post));
+const threadTarget = computed(() => blueskyThreadTarget(props.post.post.uri, props.post.post));
 
 const openPost = () => {
   const url = resolveBlueskyPostUrl(props.post.post.uri);
@@ -241,7 +247,7 @@ const runPostAction = (command: string) => {
           @openUserPage="openUserPage"
         />
         <BlueskyPostContent
-          v-if="postType[1] && quotedRecord"
+          v-if="props.showEmbeddedQuote && postType[1] && quotedRecord"
           :type="postType[1]"
           :author="props.post.post.author"
           :originAuthor="quotedRecord?.author"
@@ -282,7 +288,12 @@ const runPostAction = (command: string) => {
         <span class="count">{{ props.post.post.likeCount }}</span>
       </button>
     </div>
-    <PostActionDropdown :actions="postActions" :createdAt="postCreatedAt" @select="runPostAction" />
+    <PostActionDropdown
+      :actions="postActions"
+      :createdAt="postCreatedAt"
+      :thread-target="threadTarget"
+      @select="runPostAction"
+    />
   </div>
 </template>
 

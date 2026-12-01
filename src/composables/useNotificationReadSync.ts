@@ -4,7 +4,7 @@ import { useTimelineStore } from "@/store/timeline";
 import { resolveNotificationId, type DotENotification } from "@/utils/notifications";
 
 /** Automatically mark notifications when opened, without retrying failures in a loop. */
-export const useNotificationReadSync = () => {
+export const useNotificationReadSync = (isVisible = () => true) => {
   let stopped = false;
   const store = useStore();
   const timelineStore = useTimelineStore();
@@ -16,6 +16,7 @@ export const useNotificationReadSync = () => {
   const markOnOpen = async (): Promise<void> => {
     if (
       stopped ||
+      !isVisible() ||
       store.settings.notifications.markAsRead !== "onOpen" ||
       !timelineStore.isCurrentNotificationTimeline ||
       timelineStore.currentNotificationUnreadCount === 0
@@ -36,6 +37,7 @@ export const useNotificationReadSync = () => {
         notificationIdsKey.value,
         store.settings.notifications.markAsRead,
         timelineStore.currentNotificationUnreadCount,
+        isVisible(),
       ] as const,
     () => {
       void markOnOpen();

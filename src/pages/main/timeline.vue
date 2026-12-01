@@ -13,6 +13,7 @@ import ReadMore from "@/components/Readmore.vue";
 import TimelineHeader from "@/components/TimelineHeader.vue";
 import DoteKiraKiraLoading from "@/components/common/DoteKirakiraLoading.vue";
 import ScrollToTop from "@/components/ScrollToTop.vue";
+import PostThreadView from "@/components/PostThread/PostThreadView.vue";
 
 // コンポーネント - プラットフォーム固有
 import BlueskyPost from "@/components/PostItem/BlueskyPost.vue";
@@ -46,8 +47,9 @@ import {
   resolveBlueskyReplyRef,
 } from "@/utils/bluesky";
 import { ipcSend } from "@/utils/ipc";
-import type { DotENotification } from "@/utils/notifications";
+import { resolveNotificationId, type DotENotification } from "@/utils/notifications";
 import { useNotificationReadSync } from "@/composables/useNotificationReadSync";
+import { usePostThreadNavigation } from "@/composables/usePostThreadNavigation";
 
 // Composables
 import { useTimelineState } from "@/composables/useTimelineState";
@@ -187,6 +189,11 @@ const timelineContainer = ref<HTMLDivElement | null>(null);
 // Computed values from composables
 const hazeOpacity = computed(() => hazeSettings.value.opacity);
 const isHazeMode = computed(() => hazeSettings.value.isEnabled);
+const { threadFrames, currentThread, backFromThread, closeThreads } = usePostThreadNavigation(
+  timelineContainer,
+  () => timelineStore.isCurrentNotificationTimeline,
+  (target) => !isHazeMode.value && timelineStore.currentInstance?.type === target.platform,
+);
 const canScrollToTop = computed(() => scrollState.value.canScrollToTop);
 const canReadMore = computed(() => scrollState.value.canReadMore);
 const pendingNewPostsCount = computed(() => timelineStore.pendingNewPostsCount);
@@ -501,6 +508,7 @@ const state = reactive({
 });
 
 const onScroll = () => {
+  if (currentThread.value) return;
   scrollPosition.value = timelineContainer.value?.scrollTop || 0;
 };
 
@@ -536,19 +544,37 @@ onMounted(() => {
 });
 
 watch(
-  () => [timelineStore.currentIndex, postIdsKey.value] as const,
-  async ([nextIndex], prevValue) => {
+  () => [timelineStore.currentIndex, postIdsKey.value, Boolean(currentThread.value)] as const,
+  async ([nextIndex, , threadOpen], prevValue) => {
     const prevIndex = prevValue?.[0];
-    if (prevIndex !== undefined && nextIndex !== prevIndex) {
+    if (threadOpen || (prevIndex !== undefined && nextIndex !== prevIndex)) {
       resetPostObserver();
     }
+    if (threadOpen) return;
     await nextTick();
-    observePosts();
+    if (!currentThread.value) observePosts();
   },
   { immediate: true },
 );
 
-useNotificationReadSync();
+watch(
+  [
+    () => timelineStore.current?.id,
+    () => timelineStore.currentUser?.id,
+    () => timelineStore.currentUser?.token,
+    () => timelineStore.currentUser?.blueskySession?.did,
+    () => timelineStore.currentInstance?.id,
+    () => timelineStore.currentInstance?.type,
+    () => timelineStore.currentInstance?.url,
+  ],
+  () => void closeThreads(),
+  { flush: "sync" },
+);
+watch(isHazeMode, (haze) => {
+  if (haze) void closeThreads(true);
+});
+
+useNotificationReadSync(() => !currentThread.value);
 
 onBeforeUnmount(() => {
   resetPostObserver();
@@ -557,8 +583,8 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="page-container" :class="{ haze: isHazeMode }" :style="timelineStyle">
-    <TimelineHeader v-show="!isHazeMode" class="header" />
-    <div class="dote-timeline-container" v-if="store.errors.length">
+    <TimelineHeader v-show="!isHazeMode && !currentThread" class="header" />
+    <div class="dote-timeline-container" v-if="store.errors.length && !currentThread">
       <div class="dote-post-list">
         <ErrorPost class="post-item" v-for="(error, index) in store.errors" :error="{ ...error, index }" />
       </div>
@@ -566,6 +592,8 @@ onBeforeUnmount(() => {
     <div
       class="timeline-container"
       ref="timelineContainer"
+      v-show="!currentThread"
+      tabindex="-1"
       @scroll="onScroll"
       :class="{
         'is-adding': state.isAdding,
@@ -604,6 +632,7 @@ onBeforeUnmount(() => {
           v-if="timelineStore.current.channel === 'misskey:notifications'"
           :class="['post-item', notificationReadClasses(notification as DotENotification)]"
           v-for="notification in timelineStore.current.notifications as MisskeyEntities.Notification[]"
+          :data-notification-id="resolveNotificationId(notification)"
           :notification="notification"
           :emojis="emojis"
           :currentInstanceUrl="timelineStore.currentInstance?.url"
@@ -636,6 +665,7 @@ onBeforeUnmount(() => {
           v-for="notification in timelineStore.current?.notifications as MastodonNotificationType[]"
           :key="notification.id"
           :class="['post-item', notificationReadClasses(notification as DotENotification)]"
+          :data-notification-id="resolveNotificationId(notification)"
           :type="notification.type"
           :by="notification.account"
           :post="notification.status"
@@ -646,6 +676,7 @@ onBeforeUnmount(() => {
           v-for="notification in timelineStore.current.notifications as BlueskyNotificationType[]"
           :key="resolveBlueskyNotificationId(notification)"
           :class="['post-item', notificationReadClasses(notification as DotENotification)]"
+          :data-notification-id="resolveNotificationId(notification)"
           :notification="notification"
           :lineStyle="store.settings.postStyle"
           :currentInstanceUrl="timelineStore.currentInstance?.url"
@@ -690,7 +721,15 @@ onBeforeUnmount(() => {
       />
       <ReadMore v-if="!isHazeMode && canReadMore" />
     </div>
-    <ScrollToTop :visible="canScrollToTop" @scrollToTop="scrollToTop" />
+    <ScrollToTop v-if="!currentThread" :visible="canScrollToTop" @scrollToTop="scrollToTop" />
+    <PostThreadView
+      v-for="frame in threadFrames"
+      v-show="frame === currentThread"
+      :key="frame.key"
+      :target="frame.target"
+      :back-label="frame.backLabel"
+      @back="backFromThread"
+    />
     <ElDialog
       v-model="deleteDialogVisible"
       class="post-delete-dialog"

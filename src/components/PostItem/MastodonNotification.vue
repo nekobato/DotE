@@ -3,11 +3,13 @@ import { MastodonToot } from "@/types/mastodon";
 import { ipcSend } from "@/utils/ipc";
 import { parseMastodonText } from "@/utils/mastodon";
 import { vSafeHtml } from "@/utils/safeHtmlDirective";
+import { mastodonThreadTarget } from "@/utils/postThread";
 import { Icon } from "@iconify/vue";
 import { computed, type PropType } from "vue";
 import PostAttachments from "./PostAttachments.vue";
 import PostAttachmentsContainer from "./PostAttachmentsContainer.vue";
 import PostActionDropdown from "./PostActionDropdown.vue";
+import ThreadEntryButton from "@/components/PostThread/ThreadEntryButton.vue";
 
 const props = defineProps({
   type: {
@@ -66,6 +68,7 @@ const openUserPage = (user: MastodonToot["account"]) => {
 };
 
 const postActions = computed(() => [{ command: "open", icon: "mingcute:external-link-line", label: "投稿を開く" }]);
+const threadTarget = computed(() => props.post && mastodonThreadTarget(props.post));
 
 /**
  * Run a selected Mastodon notification action from the dropdown command.
@@ -124,6 +127,7 @@ const runPostAction = (command: string) => {
     <PostAttachmentsContainer class="attachments" v-if="postAtttachments">
       <PostAttachments :attachments="postAtttachments" />
     </PostAttachmentsContainer>
+    <ThreadEntryButton :target="threadTarget" />
     <PostActionDropdown :actions="postActions" @select="runPostAction" />
   </div>
 </template>

@@ -1,4 +1,4 @@
-import { Agent, AppBskyRichtextFacet, BlobRef, RichText } from "@atproto/api";
+import { Agent, AppBskyFeedGetPostThread, AppBskyRichtextFacet, BlobRef, RichText } from "@atproto/api";
 import type {
   AppBskyEmbedImages,
   AppBskyEmbedRecord,
@@ -8,7 +8,7 @@ import type {
 import type { OAuthSession } from "@atproto/oauth-client";
 import { createBlueskyAgent } from "../oauth/agent";
 import { getBlueskyOAuthClient } from "../oauth/client";
-import { resolveUploadFileData } from "./helpers";
+import { ApiError, resolveUploadFileData } from "./helpers";
 import { normalizeBlueskyPostLanguages } from "../../shared/bluesky-post-languages";
 
 const BLUESKY_IMAGE_MAX_COUNT = 4;
@@ -176,6 +176,23 @@ export const blueskyGetPosts = async ({ did, uris }: { did: string; uris: string
   return withAgent(did, async (agent) => {
     const res = await agent.getPosts({ uris });
     return res.data;
+  });
+};
+
+export const blueskyGetPostThread = async ({
+  did,
+  uri,
+  depth,
+  parentHeight,
+}: { did: string } & AppBskyFeedGetPostThread.QueryParams) => {
+  return withAgent(did, async (agent) => {
+    try {
+      const res = await agent.getPostThread({ uri, depth, parentHeight });
+      return res.data;
+    } catch (error) {
+      if (!(error instanceof AppBskyFeedGetPostThread.NotFoundError)) throw error;
+      throw new ApiError("Bluesky post not found", { type: "http", status: 404, message: "NotFound" });
+    }
   });
 };
 

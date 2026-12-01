@@ -1,4 +1,5 @@
 import { baseHeader } from "./request";
+import type { MisskeyNote } from "@shared/types/misskey";
 import { normalizeMisskeyPoll, type MisskeyPollInput } from "../../shared/misskey-poll";
 import {
   buildMultipartFormData,
@@ -528,25 +529,32 @@ export const misskeyGetNoteReactions = async ({
   });
 };
 
-export const misskeyGetNote = async ({
-  instanceUrl,
-  token,
-  noteId,
-}: {
+type NoteRequest = {
   instanceUrl: string;
   token: string;
   noteId: string;
-}) => {
-  const url = new URL(`/api/notes/show`, instanceUrl).toString();
-  return requestJson(url, {
+};
+
+const requestNote = <T>(
+  endpoint: "show" | "conversation" | "replies",
+  { instanceUrl, token, noteId, limit, untilId }: NoteRequest & { limit?: number; untilId?: string },
+) => {
+  const url = new URL(`/api/notes/${endpoint}`, instanceUrl).toString();
+  return requestJson<T>(url, {
     method: "POST",
     headers: baseHeader,
-    body: JSON.stringify({
-      i: token,
-      noteId,
-    }),
+    body: JSON.stringify({ i: token, noteId, limit, untilId }),
   });
 };
+
+export const misskeyGetNote = ({ instanceUrl, token, noteId }: NoteRequest) =>
+  requestNote<MisskeyNote>("show", { instanceUrl, token, noteId });
+
+export const misskeyGetNoteConversation = (params: NoteRequest & { limit: number }) =>
+  requestNote<MisskeyNote[]>("conversation", params);
+
+export const misskeyGetNoteReplies = (params: NoteRequest & { limit: number; untilId?: string }) =>
+  requestNote<MisskeyNote[]>("replies", params);
 
 export const misskeyGetMeta = async ({ instanceUrl }: { instanceUrl: string }) => {
   const url = new URL(`/api/meta`, instanceUrl).toString();
