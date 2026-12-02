@@ -14,7 +14,8 @@ import NotificationBadge from "./NotificationBadge.vue";
 import { useStore } from "@/store";
 import { mastodonChannelsMap } from "@/utils/mastodon";
 import { misskeyChannelsMap } from "@/utils/misskey";
-import { blueskyChannelsMap } from "@/utils/bluesky";
+import { blueskyChannelsMap, blueskyDiscoveryLabel } from "@/utils/bluesky";
+import type { BlueskyDiscoveryDestination } from "@/types/bluesky-discovery";
 import { resolvePlatformIconUrl } from "@/utils/platformIcon";
 import { webSocketState } from "@/utils/misskeyStream";
 import {
@@ -69,7 +70,11 @@ const webSocketStatusViewMap: Record<
 
 const isDetailVisible = ref(false);
 const detailRef = ref(null);
-const toggleButtonRef = ref(null);
+const toggleButtonRef = ref<HTMLButtonElement | null>(null);
+const emit = defineEmits<{
+  openDiscovery: [destination: BlueskyDiscoveryDestination, trigger: HTMLButtonElement | null];
+  selectTimeline: [];
+}>();
 
 type TimelineImages = {
   app: string;
@@ -146,6 +151,11 @@ onClickOutside(
 const currentTimelineImages = computed(() => {
   return toTimelineImages(timelineStore.currentInstance, timelineStore.currentUser, timelineStore.current?.channel);
 });
+const currentLabel = computed(() => {
+  const timeline = timelineStore.current;
+  return timeline && (blueskyDiscoveryLabel(timeline) ?? getChannelLabel(timeline.channel));
+});
+const isBluesky = computed(() => timelineStore.currentInstance?.type === "bluesky");
 
 const timelineWithImages = computed(() => {
   return store.$state.timelines.map((timeline) => {
@@ -155,7 +165,7 @@ const timelineWithImages = computed(() => {
       ...timeline,
       accountName: user?.name ?? "",
       accountHost: getInstanceDisplayHost(instance),
-      channelLabel: getChannelLabel(timeline.channel),
+      channelLabel: blueskyDiscoveryLabel(timeline) ?? getChannelLabel(timeline.channel),
       images: toTimelineImages(instance, user, timeline.channel),
       unreadCount: timelineStore.getNotificationUnreadCount(timeline.id),
     };
@@ -232,6 +242,18 @@ const webSocketStatusView = computed(
 
 const toggleMenu = () => {
   isDetailVisible.value = !isDetailVisible.value;
+};
+
+const openDiscovery = (kind: "search" | "addFeed") => {
+  isDetailVisible.value = false;
+  emit("openDiscovery", { kind }, toggleButtonRef.value);
+};
+
+const closeMenuFromKeyboard = (event: KeyboardEvent) => {
+  if (!isDetailVisible.value) return;
+  event.stopPropagation();
+  isDetailVisible.value = false;
+  toggleButtonRef.value?.focus();
 };
 
 const haze = () => {
@@ -320,12 +342,29 @@ const headerActionButtons = computed<HeaderActionButton[]>(() => {
         ]
       : [];
 
-  return [...baseHeaderActionButtons.slice(0, 3), ...notificationActions, ...baseHeaderActionButtons.slice(3)];
+  const searchActions = isBluesky.value
+    ? [
+        {
+          className: "search",
+          icon: "mingcute:search-line",
+          title: "投稿検索",
+          onClick: () => openDiscovery("search"),
+        },
+      ]
+    : [];
+  return [
+    ...baseHeaderActionButtons.slice(0, 2),
+    ...searchActions,
+    baseHeaderActionButtons[2],
+    ...notificationActions,
+    ...baseHeaderActionButtons.slice(3),
+  ];
 });
 
 const changeTimeline = async (index: number) => {
+  emit("selectTimeline");
+  isDetailVisible.value = false;
   await timelineStore.changeActiveTimeline(index);
-  toggleMenu();
 };
 
 watch(
@@ -356,11 +395,15 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="header">
+  <div class="header" @keydown.esc="closeMenuFromKeyboard">
     <div class="summary" :class="{ detailed: isDetailVisible }">
-      <div
+      <button
         class="timeline-images open-button"
         :class="{ open: isDetailVisible }"
+        type="button"
+        aria-label="タイムライン切替"
+        :aria-expanded="isDetailVisible"
+        :title="currentLabel"
         @click="toggleMenu"
         ref="toggleButtonRef"
       >
@@ -390,7 +433,7 @@ onBeforeUnmount(() => {
         />
         <ChannelIcon v-if="currentTimelineImages.channel" :channel="currentTimelineImages.channel" />
         <NotificationBadge :count="currentNotificationUnreadCount" />
-      </div>
+      </button>
     </div>
     <div
       class="connection-status websocket-status"
@@ -416,21 +459,26 @@ onBeforeUnmount(() => {
           <button
             class="nn-button type-ghost"
             :class="actionButton.className"
+            type="button"
             @click="actionButton.onClick"
             :title="actionButton.title"
+            :aria-label="actionButton.title"
           >
             <Icon :icon="actionButton.icon" class="nn-icon size-xsmall" />
           </button>
         </ElTooltip>
       </div>
       <div class="timeline-list">
-        <div
+        <button
           class="timeline-item"
           v-for="(timeline, index) in timelineWithImages"
           :key="timeline.id"
+          type="button"
+          :aria-current="timeline.id === timelineStore.current?.id ? 'true' : undefined"
+          :title="timeline.channelLabel"
           @click="changeTimeline(index)"
         >
-          <div
+          <span
             class="timeline-images"
             :class="{
               current: timeline.id === timelineStore.current?.id,
@@ -462,15 +510,19 @@ onBeforeUnmount(() => {
             />
             <ChannelIcon v-if="timeline.images.channel" :channel="timeline.images.channel" />
             <NotificationBadge :count="timeline.unreadCount" />
-          </div>
-          <div class="timeline-title">
-            <div class="account">
+          </span>
+          <span class="timeline-title">
+            <span class="account">
               <span class="nickname">{{ timeline.accountName }}</span>
               <span class="instance" v-if="timeline.accountHost">@{{ timeline.accountHost }}</span>
-            </div>
-            <div class="stream">{{ timeline.channelLabel }}</div>
-          </div>
-        </div>
+            </span>
+            <span class="stream">{{ timeline.channelLabel }}</span>
+          </span>
+        </button>
+        <button v-if="isBluesky" class="add-feed nn-button type-ghost" type="button" @click="openDiscovery('addFeed')">
+          <Icon icon="mingcute:add-line" class="nn-icon size-xsmall" aria-hidden="true" />
+          フィードを追加
+        </button>
       </div>
     </div>
   </div>
@@ -480,9 +532,9 @@ onBeforeUnmount(() => {
 .header {
   position: relative;
   display: flex;
+  flex: 0 0 40px;
   align-items: center;
   justify-content: center;
-  height: 40px;
   background-color: var(--dote-background-color);
   border: 1px solid var(--dote-border-color);
   -webkit-app-region: drag;
@@ -561,6 +613,7 @@ onBeforeUnmount(() => {
   }
 
   &.open-button {
+    padding: 0;
     cursor: pointer;
 
     &.open .image {
@@ -612,6 +665,8 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: flex-start;
   width: 100%;
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
   background-color: var(--dote-background-color);
   border-bottom: 1px solid var(--dote-border-color);
   box-shadow:
@@ -622,6 +677,7 @@ onBeforeUnmount(() => {
 .action-group {
   position: relative;
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: center;
   width: 100%;
@@ -641,6 +697,7 @@ onBeforeUnmount(() => {
 .timeline-list {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   gap: 8px;
   width: 100%;
   padding: 8px 4px;
@@ -652,7 +709,9 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 40px;
   padding: 8px;
+  text-align: left;
   background-color: var(--dote-background-color);
+  border: 0;
   border-radius: 4px;
   cursor: pointer;
   &:hover {
@@ -685,7 +744,7 @@ onBeforeUnmount(() => {
       text-overflow: ellipsis;
     }
     .stream {
-      flex: 0 0 auto;
+      flex: 0 1 auto;
       margin-left: 4px;
       color: var(--dote-color-white);
       font-weight: bold;
@@ -693,5 +752,11 @@ onBeforeUnmount(() => {
       line-height: 1;
     }
   }
+}
+
+.add-feed {
+  width: 100%;
+  padding: 8px;
+  border-top: 1px solid var(--dote-border-color);
 }
 </style>

@@ -25,6 +25,8 @@ export const methodOfChannel = {
   "mastodon:notifications": "mastodon:getNotifications",
   "bluesky:homeTimeline": "bluesky:getTimeline",
   "bluesky:notifications": "bluesky:getNotifications",
+  "bluesky:customFeed": "bluesky:getCustomFeed",
+  "bluesky:search": "bluesky:searchPosts",
 };
 
 export type DotEPost = MisskeyNote | MastodonToot | BlueskyFeedPost;
@@ -35,10 +37,20 @@ export type TimelineStore = Timeline & {
   mastodonNotificationReadId?: string;
   bluesky?: {
     cursor?: string;
+    discoveryLoaded?: boolean;
+    discoveryError?: string;
   };
   pendingNewPosts: DotEPost[];
   readmoreLocked: boolean;
 };
+
+export const toTimelineStore = (timeline: Timeline): TimelineStore => ({
+  ...timeline,
+  posts: [],
+  notifications: [],
+  pendingNewPosts: [],
+  readmoreLocked: false,
+});
 
 export type ErrorItem = {
   message: string;
@@ -249,15 +261,7 @@ export const useStore = defineStore("store", {
       console.info("[store] initTimelines:start");
       try {
         const timelines = await ipcInvoke("db:get-timeline-all");
-        this.$state.timelines = timelines.map((timeline) => {
-          return {
-            ...timeline,
-            posts: [],
-            notifications: [],
-            pendingNewPosts: [],
-            readmoreLocked: false,
-          };
-        });
+        this.$state.timelines = timelines.map(toTimelineStore);
         console.info("[store] initTimelines:done", { count: this.$state.timelines.length });
       } catch (error) {
         console.error("[store] initTimelines:failed", error);

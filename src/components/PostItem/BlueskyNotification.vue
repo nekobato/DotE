@@ -8,6 +8,7 @@ import { Icon } from "@iconify/vue";
 import { computed, type PropType } from "vue";
 import BlueskyPost from "./BlueskyPost.vue";
 import ThreadEntryButton from "@/components/PostThread/ThreadEntryButton.vue";
+import PostActionDropdown from "./PostActionDropdown.vue";
 
 const props = defineProps({
   notification: {
@@ -146,6 +147,11 @@ const openUserPage = () => {
         </span>
       </button>
       <ThreadEntryButton :target="threadTarget" />
+      <PostActionDropdown
+        class="notification-menu"
+        :actions="[]"
+        :author="{ did: props.notification.author.did, name: authorName }"
+      />
     </div>
     <BlueskyPost
       v-if="notificationPost"
@@ -185,6 +191,13 @@ const openUserPage = () => {
   display: flex;
   gap: 4px;
   align-items: center;
+}
+
+.notification-header > .notification-menu {
+  position: static;
+  flex-shrink: 0;
+  overflow: visible;
+  opacity: 1;
 }
 
 .notification-summary {

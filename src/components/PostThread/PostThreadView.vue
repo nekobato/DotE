@@ -6,7 +6,7 @@ import ThreadReplies from "./ThreadReplies.vue";
 import { usePostThreadStore } from "@/store/postThread";
 import type { ThreadConversation, ThreadTarget } from "@/types/post-thread";
 
-const { target, backLabel } = defineProps<{ target: ThreadTarget; backLabel: "タイムライン" | "通知" | "会話" }>();
+const { target, backLabel } = defineProps<{ target: ThreadTarget; backLabel: string }>();
 const emit = defineEmits<{ back: [] }>();
 const back = useTemplateRef<HTMLButtonElement>("back");
 const scroll = useTemplateRef<HTMLElement>("scroll");
@@ -58,7 +58,7 @@ onMounted(() => {
     <header class="thread-header">
       <button
         ref="back"
-        data-thread-back
+        data-view-back
         type="button"
         class="back nn-button type-ghost"
         :aria-label="backLabel + 'に戻る'"
@@ -69,7 +69,7 @@ onMounted(() => {
       </button>
       <h1>会話</h1>
     </header>
-    <div ref="scroll" class="thread-content" data-thread-scroll>
+    <div ref="scroll" class="thread-content" data-view-scroll>
       <p v-if="state === 'unavailable'" class="status" role="status">この投稿は表示できません</p>
       <template v-else>
         <section class="group" v-if="parents.length || (state === 'ready' && conversation?.parents.status !== 'ready')">

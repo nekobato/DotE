@@ -1,4 +1,13 @@
-import { Agent, AppBskyFeedGetPostThread, AppBskyRichtextFacet, BlobRef, RichText, XRPCError } from "@atproto/api";
+import {
+  Agent,
+  AppBskyActorDefs,
+  AppBskyFeedGetPostThread,
+  AppBskyRichtextFacet,
+  AtUri,
+  BlobRef,
+  RichText,
+  XRPCError,
+} from "@atproto/api";
 import type {
   AppBskyEmbedImages,
   AppBskyEmbedRecord,
@@ -11,6 +20,7 @@ import { getBlueskyOAuthClient, hasBlueskyOAuthSession } from "../oauth/client";
 import { ApiError, resolveUploadFileData } from "./helpers";
 import { normalizeBlueskyPostLanguages } from "../../shared/bluesky-post-languages";
 import { BLUESKY_RECONNECT_REQUIRED } from "../../shared/bluesky-oauth";
+import type { BlueskyFeedEntry, BlueskyPostPage, BlueskySearchSort } from "../../shared/types/bluesky";
 
 const BLUESKY_IMAGE_MAX_COUNT = 4;
 const BLUESKY_IMAGE_MAX_BYTES = 1_000_000;
@@ -168,6 +178,105 @@ export const blueskyGetTimeline = async ({
     return res.data;
   });
 };
+
+type FeedPageRequest = { did: string; cursor?: string; limit?: number };
+const feedCollection = "app.bsky.feed.generator";
+
+export const blueskyGetCustomFeed = ({ did, feed, cursor, limit }: FeedPageRequest & { feed: string }) =>
+  withAgent(did, async (agent): Promise<BlueskyPostPage> => {
+    const { data } = await agent.app.bsky.feed.getFeed({ feed, cursor, limit });
+    return data;
+  });
+
+export const blueskyGetAuthorFeed = ({ did, actor, cursor, limit }: FeedPageRequest & { actor: string }) =>
+  withAgent(did, async (agent): Promise<BlueskyPostPage> => {
+    const { data } = await agent.getAuthorFeed({ actor, cursor, limit, filter: "posts_and_replies_only" });
+    return data;
+  });
+
+export const blueskySearchPosts = ({
+  did,
+  query,
+  sort,
+  cursor,
+  limit,
+}: FeedPageRequest & { query: string; sort: BlueskySearchSort }) =>
+  withAgent(did, async (agent): Promise<BlueskyPostPage> => {
+    const { data } = await agent.app.bsky.feed.searchPosts({ q: query, sort, cursor, limit });
+    return { feed: data.posts.map((post) => ({ post })), cursor: data.cursor };
+  });
+
+const parseFeedUri = (input: string): AtUri | undefined => {
+  if (!input.startsWith("at://")) return undefined;
+  try {
+    const uri = new AtUri(input);
+    if (
+      uri.pathname === `/${feedCollection}/${uri.rkey}` &&
+      /^[a-zA-Z0-9._~:-]{1,512}$/.test(uri.rkey) &&
+      uri.rkey !== "." &&
+      uri.rkey !== ".." &&
+      !uri.search &&
+      !uri.hash
+    ) {
+      return uri;
+    }
+  } catch {
+    // A malformed URI is not a feed reference.
+  }
+};
+
+const parseFeedReference = (value: string): AtUri | undefined => {
+  const input = value.trim();
+  if (input.startsWith("at://")) return parseFeedUri(input);
+  try {
+    const url = new URL(input);
+    if (url.origin !== "https://bsky.app" || url.username || url.password) return undefined;
+    const path = /^\/profile\/([^/]+)\/feed\/([^/]+)\/?$/.exec(url.pathname);
+    if (path)
+      return parseFeedUri(`at://${decodeURIComponent(path[1])}/${feedCollection}/${decodeURIComponent(path[2])}`);
+  } catch {
+    // A plain string or malformed escape is not a Bluesky share URL.
+  }
+};
+
+export const blueskyResolveFeed = ({ did, input }: { did: string; input: string }) => {
+  const uri = parseFeedReference(input);
+  if (!uri) {
+    const message = "Blueskyのフィード共有URLを入力してください";
+    throw new ApiError(message, { type: "unknown", code: "InvalidBlueskyFeedUrl", message });
+  }
+  return withAgent(did, async (agent): Promise<BlueskyFeedEntry> => {
+    const actor = uri.hostname.startsWith("did:")
+      ? uri.hostname
+      : (await agent.resolveHandle({ handle: uri.hostname })).data.did;
+    const { data } = await agent.app.bsky.feed.getFeedGenerator({
+      feed: `at://${actor}/${feedCollection}/${uri.rkey}`,
+    });
+    return { uri: data.view.uri, name: data.view.displayName };
+  });
+};
+
+export const blueskyGetSavedFeeds = ({ did }: { did: string }) =>
+  withAgent(did, async (agent): Promise<BlueskyFeedEntry[]> => {
+    // The Agent convenience method can migrate preferences by writing back to the account.
+    const { data } = await agent.app.bsky.actor.getPreferences({});
+    const current = data.preferences.find((pref) => AppBskyActorDefs.isSavedFeedsPrefV2(pref));
+    const legacy = data.preferences.find((pref) => AppBskyActorDefs.isSavedFeedsPref(pref));
+    const saved = current
+      ? current.items.filter((item) => item.type === "feed").map((item) => item.value)
+      : [...(legacy?.pinned ?? []), ...(legacy?.saved ?? [])];
+    const uris = [...new Set(saved.filter((uri) => parseFeedUri(uri)))];
+    const names = new Map<string, string>();
+    const batchSize = 25;
+    for (let start = 0; start < uris.length; start += batchSize) {
+      const result = await agent.app.bsky.feed.getFeedGenerators({ feeds: uris.slice(start, start + batchSize) });
+      for (const feed of result.data.feeds) names.set(feed.uri, feed.displayName);
+    }
+    return uris.flatMap((uri) => {
+      const name = names.get(uri);
+      return name === undefined ? [] : [{ uri, name }];
+    });
+  });
 
 export const blueskyGetNotifications = async ({
   did,

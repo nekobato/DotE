@@ -39,6 +39,8 @@ const timelineStreamSources = () =>
     timelineStore.current?.options?.listId,
     timelineStore.current?.options?.tag,
     timelineStore.current?.options?.query,
+    timelineStore.current?.options?.feedUri,
+    timelineStore.current?.options?.searchSort,
     timelineStore.currentInstance?.url,
   ] as const;
 

@@ -292,6 +292,10 @@ const runPostAction = (command: string) => {
       :actions="postActions"
       :createdAt="postCreatedAt"
       :thread-target="threadTarget"
+      :author="{
+        did: props.post.post.author.did,
+        name: props.post.post.author.displayName || props.post.post.author.handle,
+      }"
       @select="runPostAction"
     />
   </div>

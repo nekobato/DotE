@@ -29,12 +29,14 @@ const channelNameToIconMap = {
   "mastodon:notifications": "mingcute:notification-line",
   "bluesky:homeTimeline": "mingcute:home-3-line",
   "bluesky:notifications": "mingcute:notification-line",
+  "bluesky:customFeed": "mingcute:layers-line",
+  "bluesky:search": "mingcute:search-line",
 };
 </script>
 <template>
-  <div class="channel-icon">
+  <span class="channel-icon">
     <Icon v-if="props.channel" :icon="channelNameToIconMap[props.channel]" class="icon" />
-  </div>
+  </span>
 </template>
 <style lang="scss" scoped>
 .channel-icon {

@@ -17,8 +17,6 @@ export const useTimelineState = () => {
 
   const scrollState = computed(() => ({
     canScrollToTop: store.settings.mode === "show" && scrollPosition.value > 0,
-    canReadMore:
-      (timelineStore.current?.posts.length ?? 0) > 0 || (timelineStore.current?.notifications.length ?? 0) > 0,
   }));
 
   const platformData = computed(() => {

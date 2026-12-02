@@ -42,7 +42,7 @@ interface IpcEventMaps {
   };
   "db:set-timeline": {
     args: Omit<Timeline, "id"> | (Partial<Timeline> & { id: string });
-    result: void;
+    result: Timeline;
   };
   "db:delete-timeline": {
     args: { id: string };

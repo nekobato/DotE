@@ -1,4 +1,5 @@
 import { MisskeyEntities } from "misskey-js";
+import type { BlueskySearchSort } from "./bluesky";
 
 export type InstanceType = "misskey" | "mastodon" | "bluesky";
 
@@ -22,7 +23,8 @@ export type MastodonChannelName =
   | "mastodon:list"
   | "mastodon:notifications";
 
-export type BlueskyChannelName = "bluesky:homeTimeline" | "bluesky:notifications";
+export type BlueskyChannelName =
+  "bluesky:homeTimeline" | "bluesky:notifications" | "bluesky:customFeed" | "bluesky:search";
 
 export type ChannelName = MisskeyChannelName | MastodonChannelName | BlueskyChannelName;
 
@@ -32,6 +34,9 @@ export type Timeline = {
   channel: ChannelName;
   options: {
     query?: string;
+    searchSort?: BlueskySearchSort;
+    feedUri?: string;
+    feedName?: string;
     channelId?: string;
     listId?: string;
     antennaId?: string;

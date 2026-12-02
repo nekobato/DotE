@@ -14,6 +14,9 @@ import TimelineHeader from "@/components/TimelineHeader.vue";
 import DoteKiraKiraLoading from "@/components/common/DoteKirakiraLoading.vue";
 import ScrollToTop from "@/components/ScrollToTop.vue";
 import PostThreadView from "@/components/PostThread/PostThreadView.vue";
+import BlueskyFeedPicker from "@/components/BlueskyDiscovery/BlueskyFeedPicker.vue";
+import BlueskyPostListView from "@/components/BlueskyDiscovery/BlueskyPostListView.vue";
+import BlueskyViewHeader from "@/components/BlueskyDiscovery/BlueskyViewHeader.vue";
 
 // コンポーネント - プラットフォーム固有
 import BlueskyPost from "@/components/PostItem/BlueskyPost.vue";
@@ -37,11 +40,13 @@ import type {
   MastodonToot as MastodonTootType,
 } from "@/types/mastodon";
 import type { BlueskyNotification as BlueskyNotificationType } from "@/types/bluesky";
+import type { BlueskyFeedEntry } from "@shared/types/bluesky";
 import { MisskeyEntities, type MisskeyNote as MisskeyNoteType } from "@shared/types/misskey";
 
 // ユーティリティ
 import {
   extractRepostReason,
+  isBlueskyDiscoveryChannel,
   resolveBlueskyFeedItemId,
   resolveBlueskyNotificationId,
   resolveBlueskyReplyRef,
@@ -49,7 +54,7 @@ import {
 import { ipcSend } from "@/utils/ipc";
 import { resolveNotificationId, type DotENotification } from "@/utils/notifications";
 import { useNotificationReadSync } from "@/composables/useNotificationReadSync";
-import { usePostThreadNavigation } from "@/composables/usePostThreadNavigation";
+import { useTimelineNavigation } from "@/composables/useTimelineNavigation";
 
 // Composables
 import { useTimelineState } from "@/composables/useTimelineState";
@@ -200,13 +205,33 @@ const timelineContainer = ref<HTMLDivElement | null>(null);
 // Computed values from composables
 const hazeOpacity = computed(() => hazeSettings.value.opacity);
 const isHazeMode = computed(() => hazeSettings.value.isEnabled);
-const { threadFrames, currentThread, backFromThread, closeThreads } = usePostThreadNavigation(
+const {
+  frames,
+  currentView,
+  open: openView,
+  back: backFromView,
+  close: closeViews,
+} = useTimelineNavigation(
   timelineContainer,
   () => timelineStore.isCurrentNotificationTimeline,
-  (target) => !isHazeMode.value && timelineStore.currentInstance?.type === target.platform,
+  (destination) =>
+    !isHazeMode.value &&
+    timelineStore.currentInstance?.type === (destination.kind === "thread" ? destination.target.platform : "bluesky"),
 );
+const isThread = computed(() => currentView.value?.destination.kind === "thread");
+const discoveryTimeline = computed(() =>
+  isBlueskyDiscoveryChannel(timelineStore.current?.channel) ? timelineStore.current?.bluesky : undefined,
+);
+const addBlueskyFeed = async (feed: BlueskyFeedEntry) => {
+  const userId = timelineStore.currentUser?.id;
+  const origin = currentView.value;
+  if (!userId) return;
+  const id = await blueskyStore.saveDiscoveryTimeline(userId, { feed });
+  if (origin !== currentView.value) return;
+  await timelineStore.changeActiveTimeline(store.timelines.findIndex((timeline) => timeline.id === id));
+  await closeViews();
+};
 const canScrollToTop = computed(() => scrollState.value.canScrollToTop);
-const canReadMore = computed(() => scrollState.value.canReadMore);
 const pendingNewPostsCount = computed(() => timelineStore.pendingNewPostsCount);
 const hasPendingNewPosts = computed(() => pendingNewPostsCount.value > 0);
 const emojis = computed(() => platformData.value.emojis);
@@ -519,7 +544,7 @@ const state = reactive({
 });
 
 const onScroll = () => {
-  if (currentThread.value) return;
+  if (currentView.value) return;
   scrollPosition.value = timelineContainer.value?.scrollTop || 0;
 };
 
@@ -555,15 +580,15 @@ onMounted(() => {
 });
 
 watch(
-  () => [timelineStore.currentIndex, postIdsKey.value, Boolean(currentThread.value)] as const,
-  async ([nextIndex, , threadOpen], prevValue) => {
+  () => [timelineStore.currentIndex, postIdsKey.value, Boolean(currentView.value)] as const,
+  async ([nextIndex, , viewOpen], prevValue) => {
     const prevIndex = prevValue?.[0];
-    if (threadOpen || (prevIndex !== undefined && nextIndex !== prevIndex)) {
+    if (viewOpen || (prevIndex !== undefined && nextIndex !== prevIndex)) {
       resetPostObserver();
     }
-    if (threadOpen) return;
+    if (viewOpen) return;
     await nextTick();
-    if (!currentThread.value) observePosts();
+    if (!currentView.value) observePosts();
   },
   { immediate: true },
 );
@@ -578,14 +603,14 @@ watch(
     () => timelineStore.currentInstance?.type,
     () => timelineStore.currentInstance?.url,
   ],
-  () => void closeThreads(),
+  () => void closeViews(),
   { flush: "sync" },
 );
 watch(isHazeMode, (haze) => {
-  if (haze) void closeThreads(true);
+  if (haze) void closeViews(true);
 });
 
-useNotificationReadSync(() => !currentThread.value);
+useNotificationReadSync(() => !currentView.value);
 
 onBeforeUnmount(() => {
   resetPostObserver();
@@ -594,8 +619,13 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="page-container" :class="{ haze: isHazeMode }" :style="timelineStyle">
-    <TimelineHeader v-show="!isHazeMode && !currentThread" class="header" />
-    <div class="dote-timeline-container" v-if="(store.errors.length || blueskyReconnectUser) && !currentThread">
+    <TimelineHeader
+      v-show="!isHazeMode && !isThread"
+      class="header"
+      @open-discovery="openView"
+      @select-timeline="closeViews()"
+    />
+    <div class="dote-timeline-container" v-if="(store.errors.length || blueskyReconnectUser) && !isThread">
       <div class="dote-post-list">
         <ErrorPost
           v-if="blueskyReconnectUser"
@@ -623,7 +653,7 @@ onBeforeUnmount(() => {
     <div
       class="timeline-container"
       ref="timelineContainer"
-      v-show="!currentThread"
+      v-show="!currentView"
       tabindex="-1"
       @scroll="onScroll"
       :class="{
@@ -749,20 +779,63 @@ onBeforeUnmount(() => {
       <DoteKiraKiraLoading
         class="timeline-loading"
         v-if="
-          !blueskyReconnectUser && !timelineStore.current?.posts?.length && !timelineStore.current?.notifications.length
+          !blueskyReconnectUser &&
+          !discoveryTimeline?.discoveryLoaded &&
+          !timelineStore.current?.posts?.length &&
+          !timelineStore.current?.notifications.length
         "
       />
-      <ReadMore v-if="!blueskyReconnectUser && !isHazeMode && canReadMore" />
+      <p v-if="!blueskyReconnectUser && discoveryTimeline?.discoveryError" class="discovery-status" role="status">
+        {{ discoveryTimeline.discoveryError }}
+      </p>
+      <p
+        v-else-if="
+          discoveryTimeline?.discoveryLoaded && !discoveryTimeline.cursor && !timelineStore.current?.posts.length
+        "
+        class="discovery-status"
+        role="status"
+      >
+        表示できる投稿はありません
+      </p>
+      <ReadMore v-if="!blueskyReconnectUser && !isHazeMode" />
     </div>
-    <ScrollToTop v-if="!currentThread" :visible="canScrollToTop" @scrollToTop="scrollToTop" />
-    <PostThreadView
-      v-for="frame in threadFrames"
-      v-show="frame === currentThread"
-      :key="frame.key"
-      :target="frame.target"
-      :back-label="frame.backLabel"
-      @back="backFromThread"
-    />
+    <ScrollToTop v-if="!currentView" :visible="canScrollToTop" @scrollToTop="scrollToTop" />
+    <template v-for="frame in frames" :key="frame.key">
+      <PostThreadView
+        v-if="frame.destination.kind === 'thread'"
+        v-show="frame === currentView"
+        :target="frame.destination.target"
+        :back-label="frame.backLabel"
+        @back="backFromView"
+      />
+      <section
+        v-else-if="frame.destination.kind === 'addFeed' && timelineStore.currentUser"
+        v-show="frame === currentView"
+        class="feed-picker"
+        aria-label="フィードを追加"
+        @keydown.esc.stop="backFromView"
+      >
+        <BlueskyViewHeader title="フィードを追加" :back-label="frame.backLabel" @back="backFromView" />
+        <div class="picker-content" data-view-scroll>
+          <BlueskyFeedPicker :user-id="timelineStore.currentUser.id" :save="addBlueskyFeed" />
+        </div>
+      </section>
+      <BlueskyPostListView
+        v-else-if="frame.destination.kind !== 'addFeed' && timelineStore.currentUser"
+        v-show="frame === currentView"
+        :destination="frame.destination"
+        :back-label="frame.backLabel"
+        :user-id="timelineStore.currentUser.id"
+        :instance-url="timelineStore.currentInstance?.url"
+        :can-delete="canDeleteBlueskyPost"
+        @back="backFromView"
+        @reply="onBlueskyReply"
+        @repost="onBlueskyRepost"
+        @quote="onBlueskyQuote"
+        @delete-repost="onBlueskyDeleteRepost"
+        @request-delete="onBlueskyDeleteRequest"
+      />
+    </template>
     <ElDialog
       v-model="deleteDialogVisible"
       class="post-delete-dialog"
@@ -834,6 +907,24 @@ body::-webkit-scrollbar {
 }
 .dote-post-list {
   padding-top: 4px;
+}
+
+.feed-picker {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--dote-background-color);
+}
+
+.picker-content {
+  overflow: hidden auto;
+}
+
+.discovery-status {
+  padding: 8px;
+  color: var(--color-text-caption);
+  font-size: var(--font-size-12);
 }
 
 .pending-posts-button {

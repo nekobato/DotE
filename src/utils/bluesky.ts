@@ -10,14 +10,26 @@ import {
 } from "@atproto/api";
 import type { BlueskyFeedPost, BlueskyPostType } from "@/types/bluesky";
 import type { Attachment } from "@shared/types/post";
-import { BlueskyChannelName } from "@shared/types/store";
+import type { BlueskyChannelName, ChannelName, Timeline } from "@shared/types/store";
 
 export const blueskyChannelsMap: Record<BlueskyChannelName, string> = {
   "bluesky:homeTimeline": "ホーム",
   "bluesky:notifications": "通知",
+  "bluesky:customFeed": "カスタムフィード",
+  "bluesky:search": "投稿検索",
 };
 
 export const blueskyChannels: BlueskyChannelName[] = Object.keys(blueskyChannelsMap) as BlueskyChannelName[];
+
+export const isBlueskyDiscoveryChannel = (
+  channel: ChannelName | undefined,
+): channel is "bluesky:customFeed" | "bluesky:search" =>
+  channel === "bluesky:customFeed" || channel === "bluesky:search";
+
+export const blueskyDiscoveryLabel = ({ channel, options }: Timeline): string | undefined => {
+  if (channel === "bluesky:customFeed") return options.feedName || blueskyChannelsMap[channel];
+  if (channel === "bluesky:search") return options.query ? `検索: ${options.query}` : blueskyChannelsMap[channel];
+};
 
 export type BlueskyPostRef = {
   uri: string;

@@ -1,5 +1,8 @@
 import { computed, nextTick, provide, shallowRef, type Ref } from "vue";
-import { openPostThreadKey, type OpenPostThread, type ThreadTarget } from "@/types/post-thread";
+import { openPostThreadKey, type ThreadTarget } from "@/types/post-thread";
+import { openBlueskyAuthorKey, type BlueskyDiscoveryDestination } from "@/types/bluesky-discovery";
+
+export type TimelineDestination = { kind: "thread"; target: ThreadTarget } | BlueskyDiscoveryDestination;
 
 type ScrollPosition = {
   container: HTMLElement;
@@ -7,10 +10,10 @@ type ScrollPosition = {
   anchor?: { target: string | HTMLElement; offset: number };
 };
 
-type ThreadFrame = {
+type ViewFrame = {
   key: number;
-  target: ThreadTarget;
-  backLabel: "タイムライン" | "通知" | "会話";
+  destination: TimelineDestination;
+  backLabel: string;
   trigger: HTMLElement | null;
   scroll?: ScrollPosition;
 };
@@ -51,52 +54,64 @@ const restoreScroll = (position?: ScrollPosition) => {
   container.scrollTo({ top, behavior: "instant" });
 };
 
-export const usePostThreadNavigation = (
+const viewTitle = { thread: "会話", author: "投稿者フィード", search: "投稿検索", addFeed: "フィードを追加" };
+
+const sameDestination = (a: TimelineDestination, b: TimelineDestination) => {
+  if (a.kind === "thread" && b.kind === "thread") return a.target.id === b.target.id;
+  if (a.kind === "author" && b.kind === "author") return a.author.did === b.author.did;
+  return a.kind === b.kind;
+};
+
+export const useTimelineNavigation = (
   timelineContainer: Ref<HTMLDivElement | null>,
   isNotifications: () => boolean,
-  canOpen: (target: ThreadTarget) => boolean,
+  canOpen: (destination: TimelineDestination) => boolean,
 ) => {
-  const threadFrames = shallowRef<ThreadFrame[]>([]);
-  const currentThread = computed(() => threadFrames.value[threadFrames.value.length - 1]);
+  const frames = shallowRef<ViewFrame[]>([]);
+  const currentView = computed(() => frames.value[frames.value.length - 1]);
   let nextKey = 0;
 
-  const open: OpenPostThread = (target, trigger) => {
-    if (!target.id || !canOpen(target) || currentThread.value?.target.id === target.id) return;
-    const parent = currentThread.value;
-    const container = parent ? trigger?.closest<HTMLElement>("[data-thread-scroll]") : timelineContainer.value;
-    const frame: ThreadFrame = {
+  const open = (destination: TimelineDestination, trigger: HTMLElement | null) => {
+    const parent = currentView.value;
+    if (!canOpen(destination) || (parent && sameDestination(parent.destination, destination))) return;
+    const container = parent ? trigger?.closest<HTMLElement>("[data-view-scroll]") : timelineContainer.value;
+    const frame: ViewFrame = {
       key: nextKey++,
-      target,
-      backLabel: parent ? "会話" : isNotifications() ? "通知" : "タイムライン",
+      destination,
+      backLabel: parent ? viewTitle[parent.destination.kind] : isNotifications() ? "通知" : "タイムライン",
       trigger,
       scroll: container ? captureScroll(container, parent ? trigger : null) : undefined,
     };
-    threadFrames.value = [...threadFrames.value, frame];
+    frames.value = [...frames.value, frame];
   };
-  provide(openPostThreadKey, open);
 
-  const backFromThread = async () => {
-    const frame = currentThread.value;
+  provide(openPostThreadKey, (target, trigger) => {
+    if (target.id) open({ kind: "thread", target }, trigger);
+  });
+  provide(openBlueskyAuthorKey, (author, trigger) => open({ kind: "author", author }, trigger));
+
+  const back = async () => {
+    const frame = currentView.value;
     if (!frame) return;
-    threadFrames.value = threadFrames.value.slice(0, -1);
-    const parent = currentThread.value;
+    frames.value = frames.value.slice(0, -1);
+    const parent = currentView.value;
     await nextTick();
-    if (currentThread.value !== parent) return;
+    if (currentView.value !== parent) return;
     restoreScroll(frame.scroll);
     const fallback = parent
-      ? frame.scroll?.container.parentElement?.querySelector<HTMLButtonElement>("[data-thread-back]")
+      ? frame.scroll?.container.parentElement?.querySelector<HTMLButtonElement>("[data-view-back]")
       : timelineContainer.value;
     const focus = frame.trigger?.isConnected ? frame.trigger : fallback;
     focus?.focus({ preventScroll: true });
   };
 
-  const closeThreads = async (restoreTimeline = false) => {
-    const origin = threadFrames.value[0]?.scroll;
-    threadFrames.value = [];
+  const close = async (restoreTimeline = false) => {
+    const origin = frames.value[0]?.scroll;
+    frames.value = [];
     if (!restoreTimeline || !origin) return;
     await nextTick();
-    if (!currentThread.value) restoreScroll(origin);
+    if (!currentView.value) restoreScroll(origin);
   };
 
-  return { threadFrames, currentThread, backFromThread, closeThreads };
+  return { frames, currentView, open, back, close };
 };

@@ -7,6 +7,7 @@ import { methodOfChannel } from "@/store";
 import { useBlueskyStore } from "@/store/bluesky";
 import { ChannelName } from "@shared/types/store";
 import type { ApiInvokeResult } from "@shared/types/ipc";
+import { isBlueskyDiscoveryChannel } from "@/utils/bluesky";
 
 export function useTimelineReadmore() {
   const timelineStore = useTimelineStore();
@@ -41,6 +42,9 @@ export function useTimelineReadmore() {
   });
 
   const canReadmore = computed(() => {
+    if (isBlueskyDiscoveryChannel(timelineStore.current?.channel)) {
+      return Boolean(timelineStore.current?.bluesky?.cursor);
+    }
     return (
       (timelineStore.current?.posts && timelineStore.current?.posts.length > 0) ||
       (timelineStore.current?.notifications && timelineStore.current?.notifications.length > 0)
@@ -96,7 +100,7 @@ export function useTimelineReadmore() {
   };
 
   const readmore = async () => {
-    if (!timelineStore.current?.channel || loading.value) {
+    if (!timelineStore.current?.channel || !canReadmore.value || loading.value) {
       return;
     }
 
