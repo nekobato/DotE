@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
+import { effectScope } from "vue";
 import type { AppBskyFeedDefs } from "@atproto/api";
+import { useStream } from "@/composables/useStream";
+import { useTimelineReadmore } from "@/composables/useTimelineReadmore";
 import type { BlueskyFeedPost } from "@/types/bluesky";
 import type { InstanceStore, User } from "@shared/types/store";
 import { BLUESKY_RECONNECT_REQUIRED } from "@shared/bluesky-oauth";
@@ -107,6 +110,107 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe("Bluesky custom and search timelines", () => {
+  const feedUri = "at://did:plc:author/app.bsky.feed.generator/picks";
+  const numberedPost = (number: number) => ({ post: { ...post(), uri: `${postUri}-${number}` } });
+
+  it.each(["bluesky:customFeed", "bluesky:search"] as const)(
+    "loads post 11 next when %s displays only 10 posts initially",
+    async (channel) => {
+      const { root, bluesky, timeline } = setup();
+      root.settings.maxPostCount = 10;
+      root.timelines[0].channel = channel;
+      root.timelines[0].options = channel === "bluesky:customFeed" ? { feedUri } : { query: "散歩" };
+      const posts = Array.from({ length: 45 }, (_, index) => numberedPost(index + 1));
+      invoke.mockImplementation(async (_channel, { limit, cursor }) => {
+        const offset = Number(cursor ?? 0);
+        const end = offset + limit;
+        return {
+          ok: true,
+          data: { feed: posts.slice(offset, end), cursor: end < posts.length ? String(end) : undefined },
+        };
+      });
+
+      await timeline.fetchInitialPosts();
+      expect(root.timelines[0].posts.map(({ post }) => post.uri)).toEqual(
+        posts.slice(0, 10).map(({ post }) => post.uri),
+      );
+
+      await bluesky.fetchOlderPosts(channel);
+      expect(root.timelines[0].posts.map(({ post }) => post.uri)).toEqual(
+        posts.slice(0, 30).map(({ post }) => post.uri),
+      );
+    },
+  );
+
+  it("keeps polling a paginated custom feed and preserves its posts and cursor through the final page", async () => {
+    const { root } = setup();
+    const target = root.timelines[0];
+    target.channel = "bluesky:customFeed";
+    target.options = { feedUri };
+    const [newest, newer, first, second, third, last] = [6, 5, 1, 2, 3, 4].map(numberedPost);
+    invoke
+      .mockResolvedValueOnce({ ok: true, data: { feed: [first, second], cursor: "older" } })
+      .mockResolvedValueOnce({ ok: true, data: { feed: [third], cursor: "last" } })
+      .mockResolvedValueOnce({ ok: true, data: { feed: [newer, second, first], cursor: "new-head" } })
+      .mockResolvedValueOnce({ ok: true, data: { feed: [last] } })
+      .mockResolvedValueOnce({ ok: true, data: { feed: [newest, newer, first], cursor: "newer-head" } });
+
+    vi.useFakeTimers();
+    vi.stubGlobal("window", { setInterval });
+    const scope = effectScope();
+    try {
+      const stream = scope.run(useStream)!;
+      const pagination = scope.run(useTimelineReadmore)!;
+      stream.initStream();
+      await vi.advanceTimersByTimeAsync(0);
+      await pagination.readmore();
+
+      await vi.advanceTimersByTimeAsync(target.updateInterval);
+      expect(target.posts.map(({ post }) => post.uri)).toEqual(
+        [newer, first, second, third].map(({ post }) => post.uri),
+      );
+      expect(target.bluesky?.cursor).toBe("last");
+
+      await pagination.readmore();
+      expect(pagination.canReadmore.value).toBe(false);
+      await vi.advanceTimersByTimeAsync(target.updateInterval);
+      expect(target.posts.map(({ post }) => post.uri)).toEqual(
+        [newest, newer, first, second, third, last].map(({ post }) => post.uri),
+      );
+      expect(pagination.canReadmore.value).toBe(false);
+    } finally {
+      scope.stop();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("starts a saved search without scheduling automatic updates", async () => {
+    const { root, timeline } = setup();
+    const target = root.timelines[0];
+    target.channel = "bluesky:search";
+    target.options = { query: "散歩" };
+    const [first, refreshed] = [1, 2].map(numberedPost);
+    invoke
+      .mockResolvedValueOnce({ ok: true, data: { feed: [first] } })
+      .mockResolvedValueOnce({ ok: true, data: { feed: [refreshed] } });
+
+    const schedule = vi.fn();
+    vi.stubGlobal("window", { setInterval: schedule });
+    const scope = effectScope();
+    try {
+      scope.run(useStream)!.initStream();
+      await vi.waitFor(() => expect(target.posts[0].id).toBe(first.post.uri));
+      expect(schedule).not.toHaveBeenCalled();
+
+      await timeline.fetchInitialPosts();
+      expect(target.posts[0].id).toBe(refreshed.post.uri);
+    } finally {
+      scope.stop();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps the generator's order and appends unique items using the current cursor", async () => {
     const { root, bluesky, timeline } = setup();
     const feedUri = "at://did:plc:creator/app.bsky.feed.generator/photos";
