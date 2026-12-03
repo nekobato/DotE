@@ -5,7 +5,7 @@ import { misskeyChannels, resolveMisskeyNote } from "@/utils/misskey";
 import { useBlueskyPolling, useMastodonPolling, useMisskeyPolling } from "@/utils/polling";
 import { MisskeyStreamChannel, useMisskeyStream, webSocketState as misskeyWebSocketState } from "@/utils/misskeyStream";
 import { BlueskyChannelName, MastodonChannelName, MisskeyChannelName } from "@shared/types/store";
-import { blueskyChannels, isBlueskyDiscoveryChannel } from "@/utils/bluesky";
+import { blueskyChannels } from "@/utils/bluesky";
 import { nextTick, watch } from "vue";
 import { useMastodonStream } from "@/utils/mastodonStream";
 import { MisskeyNote } from "@shared/types/misskey";
@@ -92,7 +92,6 @@ export function useStream() {
 
   const blueskyPolling = useBlueskyPolling({
     poll: () => {
-      if (isBlueskyDiscoveryChannel(timelineStore.current?.channel) && timelineStore.isReadmoreLocked) return;
       timelineStore.fetchInitialPosts();
     },
   });
@@ -352,7 +351,11 @@ export function useStream() {
       }
     }
 
-    if (blueskyChannels.includes(current.channel as BlueskyChannelName) && current.updateInterval > 0) {
+    if (
+      blueskyChannels.includes(current.channel as BlueskyChannelName) &&
+      current.channel !== "bluesky:search" &&
+      current.updateInterval > 0
+    ) {
       // Blueskyはストリーミングに対応していないため、ポーリングを使用
       blueskyPolling.startPolling(timelineStore.current.updateInterval);
     }

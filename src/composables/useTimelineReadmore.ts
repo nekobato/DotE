@@ -108,7 +108,8 @@ export function useTimelineReadmore() {
     if (!request.isCurrent()) return;
     const requestGeneration = ++generation;
     const beforeCount = postsOrNotifications.value.length;
-    timelineStore.startReadmore();
+    const usesReadmoreLock = !isBlueskyDiscoveryChannel(timelineStore.current.channel);
+    if (usesReadmoreLock) timelineStore.startReadmore();
     loading.value = true;
 
     try {
@@ -130,7 +131,7 @@ export function useTimelineReadmore() {
     } finally {
       if (requestGeneration === generation) {
         const afterCount = postsOrNotifications.value.length;
-        if (request.isCurrent() && afterCount <= beforeCount) {
+        if (usesReadmoreLock && request.isCurrent() && afterCount <= beforeCount) {
           timelineStore.applyPendingNewPosts();
         }
         loading.value = false;

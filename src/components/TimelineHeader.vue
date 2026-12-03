@@ -194,7 +194,7 @@ const shouldShowLocalUpdateCountdown = computed(() => {
   const type = timelineStore.currentInstance?.type;
   const channel = timelineStore.current?.channel;
   const interval = timelineStore.current?.updateInterval ?? 0;
-  if (!interval) return false;
+  if (!interval || channel === "bluesky:search") return false;
   if (type === "misskey") return false;
   if (type === "bluesky") return true;
   if (type === "mastodon" && channel !== "mastodon:notifications") return true;

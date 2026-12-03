@@ -491,7 +491,8 @@ export const useBlueskyStore = defineStore("bluesky", () => {
     const request = captureTimelineRequest(store, getTimelineStore());
     discoveryRequests.add(target);
     try {
-      const result = await fetchPostPage(target.userId, query, cursor, cursor ? 20 : 40);
+      const limit = cursor ? 20 : Math.min(40, store.settings.maxPostCount);
+      const result = await fetchPostPage(target.userId, query, cursor, limit);
       if (!request.isCurrent() || !result) return;
       if (!result.ok) {
         target.bluesky = {
@@ -504,13 +505,25 @@ export const useBlueskyStore = defineStore("bluesky", () => {
 
       const { feed, cursor: nextCursor } = result.data;
       syncRepostRecords(feed);
+      if (!cursor && target.channel === "bluesky:customFeed" && target.bluesky?.hasLoadedOlderPage) {
+        // Refresh the head while retaining the loaded order and its pagination cursor.
+        const refreshedById = new Map(uniqueBlueskyFeedItems(feed).map((post) => [post.id, post]));
+        const loadedPosts = target.posts.map((post) => {
+          const refreshed = refreshedById.get(post.id);
+          refreshedById.delete(post.id);
+          return refreshed ?? post;
+        });
+        target.posts = [...refreshedById.values(), ...loadedPosts];
+        target.bluesky.discoveryError = undefined;
+        return;
+      }
+
       // The generator or search service determines the order and eligible replies.
-      target.posts = cursor
-        ? uniqueBlueskyFeedItems([...(target.posts as BlueskyFeedPost[]), ...feed])
-        : uniqueBlueskyFeedItems(feed).slice(0, store.settings.maxPostCount);
+      target.posts = uniqueBlueskyFeedItems(cursor ? [...(target.posts as BlueskyFeedPost[]), ...feed] : feed);
       target.bluesky = {
         discoveryLoaded: true,
         cursor: nextCursor === cursor ? undefined : nextCursor,
+        hasLoadedOlderPage: cursor && target.channel === "bluesky:customFeed" ? true : undefined,
       };
     } finally {
       discoveryRequests.delete(target);

@@ -39,6 +39,7 @@ export type TimelineStore = Timeline & {
     cursor?: string;
     discoveryLoaded?: boolean;
     discoveryError?: string;
+    hasLoadedOlderPage?: boolean;
   };
   pendingNewPosts: DotEPost[];
   readmoreLocked: boolean;
@@ -118,10 +119,11 @@ export const useStore = defineStore("store", {
         await this.initMisskeyEmojis();
         console.info("[store] init -> initInstanceMeta");
         await this.initInstanceMeta();
-        console.info("[store] init -> initTimelines");
-        await this.initTimelines();
         console.info("[store] init -> initSettings");
         await this.initSettings();
+        // An active timeline can start fetching as soon as it becomes available.
+        console.info("[store] init -> initTimelines");
+        await this.initTimelines();
         console.info("[store] init:done");
       } catch (error) {
         console.error("[store] init:failed", error);
