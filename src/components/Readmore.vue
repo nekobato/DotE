@@ -6,7 +6,13 @@ const { loading, canReadmore, readmore } = useTimelineReadmore();
 </script>
 <template>
   <div class="readmore-container" v-if="canReadmore">
-    <button class="readmore-button nn-button" @click="readmore">
+    <button
+      class="readmore-button nn-button"
+      type="button"
+      aria-label="次の投稿を表示"
+      :disabled="loading"
+      @click="readmore"
+    >
       <DoteLoading size="small" v-if="loading" />
       <Icon icon="mingcute:arrows-down-line" :width="24" :height="24" color="#adadad" v-else />
     </button>

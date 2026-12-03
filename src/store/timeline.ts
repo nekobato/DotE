@@ -2,7 +2,7 @@ import type { MisskeyEntities } from "@shared/types/misskey";
 import { ipcInvoke } from "@/utils/ipc";
 import { defineStore } from "pinia";
 import { computed } from "vue";
-import { DotEPost, TimelineStore, useStore } from ".";
+import { DotEPost, TimelineStore, toTimelineStore, useStore } from ".";
 import type { Timeline, InstanceStore } from "@shared/types/store";
 import { MastodonNotification } from "@/types/mastodon";
 import type { BlueskyNotification } from "@/types/bluesky";
@@ -435,8 +435,9 @@ export const useTimelineStore = defineStore("timeline", () => {
   };
 
   const createTimeline = async (timeline: Omit<Timeline, "id">) => {
-    await ipcInvoke("db:set-timeline", timeline);
-    await store.initTimelines();
+    const saved = await ipcInvoke("db:set-timeline", timeline);
+    store.timelines.push(toTimelineStore(saved));
+    return saved.id;
   };
 
   /**

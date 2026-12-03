@@ -9,6 +9,9 @@ import { useInstanceStore } from "@/store/instance";
 import { MastodonListItem } from "@/types/mastodon";
 import { useMisskeyStore } from "@/store/misskey";
 import { useMastodonStore } from "@/store/mastodon";
+import { useTimelineStore } from "@/store/timeline";
+import type { BlueskyFeedEntry, BlueskySearchSort } from "@shared/types/bluesky";
+import BlueskyFeedPicker from "@/components/BlueskyDiscovery/BlueskyFeedPicker.vue";
 
 const props = defineProps<{
   timeline: Timeline;
@@ -22,6 +25,7 @@ const store = useStore();
 const instanceStore = useInstanceStore();
 const misskeyStore = useMisskeyStore();
 const mastodonStore = useMastodonStore();
+const timelineStore = useTimelineStore();
 
 const misskeyStreamOptions: {
   label: string;
@@ -111,6 +115,14 @@ const blueskyStreamOptions: {
     label: "通知",
     value: "bluesky:notifications",
   },
+  {
+    label: "カスタムフィード",
+    value: "bluesky:customFeed",
+  },
+  {
+    label: "投稿検索",
+    value: "bluesky:search",
+  },
 ];
 
 const followedMisskeyChannels = ref<MisskeyChannel[]>([]);
@@ -122,6 +134,8 @@ const antennaId = ref(props.timeline.options?.antennaId ?? "");
 const listId = ref(props.timeline.options?.listId ?? "");
 const tag = ref(props.timeline.options?.tag ?? "");
 const searchQuery = ref(props.timeline.options?.query ?? "");
+const searchSort = ref<BlueskySearchSort>(props.timeline.options?.searchSort ?? "latest");
+const editingFeed = ref(false);
 
 const accountOptions = computed(() =>
   store.users.map((user) => ({
@@ -158,6 +172,8 @@ const clearOptionValues = () => {
   listId.value = "";
   tag.value = "";
   searchQuery.value = "";
+  searchSort.value = "latest";
+  editingFeed.value = false;
 };
 
 const getDefeaultChannel = (instanceType: InstanceType) => {
@@ -175,11 +191,13 @@ const onChangeUser = async (userId: string) => {
   const instance = instanceStore.findInstanceByUserId(userId);
   if (!instance) return;
   const defaultChannel = getDefeaultChannel(instance.type);
+  clearOptionValues();
   emit("updateTimeline", {
     ...props.timeline,
     userId,
     channel: defaultChannel,
     options: {},
+    updateInterval: props.timeline.updateInterval || 60_000,
   });
 };
 
@@ -189,6 +207,7 @@ const onChangeStream = async (channel: ChannelName) => {
     ...props.timeline,
     channel,
     options: {},
+    updateInterval: channel === "bluesky:search" ? 0 : props.timeline.updateInterval || 60_000,
   });
 };
 
@@ -232,9 +251,18 @@ const onChangeSearchQuery = async (query: string) => {
   emit("updateTimeline", {
     ...props.timeline,
     options: {
-      query,
+      query: props.timeline.channel === "bluesky:search" ? query.trim() : query,
+      ...(props.timeline.channel === "bluesky:search" ? { searchSort: searchSort.value } : {}),
     },
   });
+};
+
+const applyBlueskyFeed = async (feed: BlueskyFeedEntry) => {
+  await timelineStore.updateTimeline({
+    ...props.timeline,
+    options: { feedUri: feed.uri, feedName: feed.name },
+  });
+  editingFeed.value = false;
 };
 
 const fetchSelectionsFromChannel = async (channel: ChannelName) => {
@@ -339,8 +367,10 @@ onMounted(() => {
         </ElSelect>
       </div>
     </div>
-    <!-- misskey:search -->
-    <div class="dote-field-row indent-1" v-if="props.timeline.channel === 'misskey:search'">
+    <div
+      class="dote-field-row indent-1"
+      v-if="props.timeline.channel === 'misskey:search' || props.timeline.channel === 'bluesky:search'"
+    >
       <div class="content">
         <Icon icon="mingcute:search-line" class="nn-icon size-small" />
         <span class="label">検索</span>
@@ -349,6 +379,37 @@ onMounted(() => {
         <ElInput size="small" v-model="searchQuery" @change="onChangeSearchQuery" />
       </div>
     </div>
+    <div v-if="props.timeline.channel === 'bluesky:search'" class="dote-field-row indent-1">
+      <div class="content">
+        <Icon icon="mingcute:sort-descending-line" class="nn-icon size-small" />
+        <span class="label">表示順</span>
+      </div>
+      <div class="actions for-select">
+        <ElSelect v-model="searchSort" size="small" @change="onChangeSearchQuery(searchQuery)" aria-label="表示順">
+          <ElOption label="新着" value="latest" />
+          <ElOption label="上位" value="top" />
+        </ElSelect>
+      </div>
+    </div>
+    <template v-if="props.timeline.channel === 'bluesky:customFeed'">
+      <div class="dote-field-row indent-1" v-if="props.timeline.options.feedUri">
+        <div class="content">
+          <span class="feed-name">{{ props.timeline.options.feedName ?? props.timeline.options.feedUri }}</span>
+        </div>
+        <div class="actions">
+          <button type="button" class="nn-button size-small" @click="editingFeed = !editingFeed">
+            {{ editingFeed ? "閉じる" : "フィードを変更" }}
+          </button>
+        </div>
+      </div>
+      <BlueskyFeedPicker
+        v-if="editingFeed || !props.timeline.options.feedUri"
+        :key="props.timeline.userId"
+        :user-id="props.timeline.userId"
+        :save="applyBlueskyFeed"
+        action-label="適用"
+      />
+    </template>
     <!-- misskey:hashtag -->
     <div class="dote-field-row indent-1" v-if="props.timeline.channel === 'misskey:hashtag'">
       <div class="content">
@@ -411,6 +472,9 @@ onMounted(() => {
 .actions.for-select,
 .actions.for-text-field {
   width: 200px;
+}
+.feed-name {
+  overflow-wrap: anywhere;
 }
 .action {
   > svg {

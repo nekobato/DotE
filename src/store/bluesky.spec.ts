@@ -106,6 +106,86 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 
+describe("Bluesky custom and search timelines", () => {
+  it("keeps the generator's order and appends unique items using the current cursor", async () => {
+    const { root, bluesky, timeline } = setup();
+    const feedUri = "at://did:plc:creator/app.bsky.feed.generator/photos";
+    root.timelines[0].channel = "bluesky:customFeed";
+    root.timelines[0].options = { feedUri };
+    const rankedFirst = feed();
+    const rankedSecond = { post: { ...post(), uri: postUri + "2", indexedAt: "2026-11-03T00:00:00.000Z" } };
+    const next = { post: { ...post(), uri: postUri + "3" } };
+    invoke
+      .mockResolvedValueOnce({ ok: true, data: { feed: [rankedFirst, rankedSecond], cursor: "next-page" } })
+      .mockResolvedValueOnce({ ok: true, data: { feed: [rankedSecond, next], cursor: "next-page" } });
+
+    await timeline.fetchInitialPosts();
+    await bluesky.fetchOlderPosts("bluesky:customFeed");
+    await bluesky.fetchOlderPosts("bluesky:customFeed");
+
+    expect(root.timelines[0].posts.map((item) => item.post.uri)).toEqual([postUri, postUri + "2", postUri + "3"]);
+    expect(root.timelines[0].bluesky?.cursor).toBeUndefined();
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenNthCalledWith(2, "api", {
+      method: "bluesky:getCustomFeed",
+      feed: feedUri,
+      did: "did:plc:alice",
+      limit: 20,
+      cursor: "next-page",
+    });
+  });
+
+  it("preserves the results and cursor when a saved search's next page fails", async () => {
+    const { root, bluesky, timeline } = setup();
+    root.timelines[0].channel = "bluesky:search";
+    root.timelines[0].options = { query: "散歩", searchSort: "top" };
+    invoke
+      .mockResolvedValueOnce({ ok: true, data: { feed: [feed()], cursor: "next-page" } })
+      .mockResolvedValueOnce(failure);
+
+    await timeline.fetchInitialPosts();
+    await bluesky.fetchOlderPosts("bluesky:search");
+
+    expect(root.timelines[0].posts).toHaveLength(1);
+    expect(root.timelines[0].bluesky).toEqual({
+      cursor: "next-page",
+      discoveryLoaded: true,
+      discoveryError: "次の投稿を取得できませんでした",
+    });
+    expect(invoke).toHaveBeenNthCalledWith(2, "api", {
+      method: "bluesky:searchPosts",
+      query: "散歩",
+      sort: "top",
+      did: "did:plc:alice",
+      limit: 20,
+      cursor: "next-page",
+    });
+  });
+
+  it("saves the same account's search once without clearing the current timeline", async () => {
+    const { root, bluesky } = setup();
+    const saved = deferred();
+    invoke.mockReturnValueOnce(saved.promise);
+    const search = { query: "散歩", sort: "top" } as const;
+    const first = bluesky.saveDiscoveryTimeline("alice", search);
+    const second = bluesky.saveDiscoveryTimeline("alice", search);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    saved.resolve({
+      id: "search",
+      userId: "alice",
+      channel: "bluesky:search",
+      options: { query: "散歩", searchSort: "top" },
+      updateInterval: 0,
+      available: false,
+    });
+    await expect(Promise.all([first, second])).resolves.toEqual(["search", "search"]);
+    await expect(bluesky.saveDiscoveryTimeline("alice", search)).resolves.toBe("search");
+    expect(root.timelines[0].posts).toHaveLength(1);
+    expect(root.timelines.filter((timeline) => timeline.id === "search")).toHaveLength(1);
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("Bluesky reconnection", () => {
   const expired = { ok: false, error: { type: "http", status: 401, code: BLUESKY_RECONNECT_REQUIRED } };
 

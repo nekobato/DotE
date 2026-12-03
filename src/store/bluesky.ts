@@ -1,18 +1,21 @@
 import { captureTimelineRequest } from "./timelineRequest";
 import { defineStore } from "pinia";
-import { methodOfChannel, useStore } from ".";
+import { methodOfChannel, useStore, type TimelineStore } from ".";
 import { useTimelineStore } from "./timeline";
 import { ipcInvoke } from "@/utils/ipc";
 import type { AppBskyFeedDefs, AppBskyNotificationListNotifications } from "@atproto/api";
 import type { ChannelName } from "@shared/types/store";
-import { computed, reactive, ref } from "vue";
+import { reactive, ref, type Ref } from "vue";
 import type { User } from "@shared/types/store";
 import type { ApiInvokeResult } from "@shared/types/ipc";
 import { BLUESKY_RECONNECT_REQUIRED } from "@shared/bluesky-oauth";
 import { summarizeDiagnosticError } from "@shared/diagnostics";
 import type { BlueskyFeedPost } from "@/types/bluesky";
+import type { BlueskyPostQuery } from "@/types/bluesky-discovery";
+import type { BlueskyFeedEntry, BlueskyPostPage, BlueskySearchSort } from "@shared/types/bluesky";
 import {
   extractRepostReason,
+  isBlueskyDiscoveryChannel,
   mergeBlueskyFeedItemsByDateDesc,
   resolveBlueskyFeedItemId,
   resolveBlueskyNotificationId,
@@ -23,6 +26,8 @@ import {
 import { removePostAcrossTimelines } from "@/utils/removePostAcrossTimelines";
 
 const LOCAL_BLUESKY_POST_TTL_MS = 5 * 60 * 1000;
+
+type SavedDiscoverySource = { feed: BlueskyFeedEntry } | { query: string; sort: BlueskySearchSort };
 
 type BlueskyTimelineTarget = {
   timelineId?: string;
@@ -52,6 +57,14 @@ export const useBlueskyStore = defineStore("bluesky", () => {
   const reconnectRequired = reactive(new Set<string>());
   const failedReconnects = reactive(new Set<string>());
   const reconnectingUserId = ref<string>();
+  const discoveryRequests = new WeakSet<TimelineStore>();
+  const discoverySaves = new Map<string, Promise<string>>();
+  const openPostLists = new Map<Ref<BlueskyFeedPost[]>, string>();
+
+  const registerPostList = (userId: string, posts: Ref<BlueskyFeedPost[]>) => {
+    openPostLists.set(posts, userId);
+    return () => openPostLists.delete(posts);
+  };
 
   const repostKey = ({ userId, postUri }: { userId: string; postUri: string }) => `${userId}:${postUri}`;
   const isRepostPending = (target: { userId: string; postUri: string }) => pendingReposts.has(repostKey(target));
@@ -143,10 +156,59 @@ export const useBlueskyStore = defineStore("bluesky", () => {
     return result.data;
   };
 
-  const currentPosts = computed<BlueskyFeedPost[]>(() => {
-    const timeline = getTimelineStore();
-    return (store.timelines[timeline.currentIndex]?.posts as BlueskyFeedPost[]) || [];
-  });
+  const requestForAccount = async <T>(
+    userId: string,
+    request: { method: string } & Record<string, unknown>,
+  ): Promise<ApiInvokeResult<T> | undefined> => {
+    const user = store.users.find((candidate) => candidate.id === userId);
+    const session = user?.blueskySession;
+    if (!user || !session?.did || needsReconnect(user) || reconnectingUserId.value === userId) return;
+    try {
+      const result: ApiInvokeResult<T> = await ipcInvoke("api", { ...request, did: session.did });
+      if (!isCurrentSession(userId, session)) return;
+      markReconnectRequired(userId, result);
+      return result;
+    } catch (error) {
+      if (!isCurrentSession(userId, session)) return;
+      console.warn("Bluesky request failed", summarizeDiagnosticError(error));
+      return { ok: false, error: { type: "network", message: "Blueskyに接続できませんでした" } };
+    }
+  };
+
+  const fetchPostPage = (userId: string, query: BlueskyPostQuery, cursor?: string, limit = 30) =>
+    requestForAccount<BlueskyPostPage>(userId, { ...query, cursor, limit });
+
+  const getSavedFeeds = (userId: string) =>
+    requestForAccount<BlueskyFeedEntry[]>(userId, { method: "bluesky:getSavedFeeds" });
+
+  const resolveFeed = (userId: string, input: string) =>
+    requestForAccount<BlueskyFeedEntry>(userId, { method: "bluesky:resolveFeed", input });
+
+  const saveDiscoveryTimeline = (userId: string, source: SavedDiscoverySource) => {
+    const isFeed = "feed" in source;
+    const channel = isFeed ? "bluesky:customFeed" : "bluesky:search";
+    const existing = store.timelines.find(({ userId: owner, channel: kind, options }) => {
+      if (owner !== userId || kind !== channel) return false;
+      return isFeed
+        ? options.feedUri === source.feed.uri
+        : options.query === source.query && (options.searchSort ?? "latest") === source.sort;
+    });
+    if (existing) return Promise.resolve(existing.id);
+
+    const options = isFeed
+      ? { feedUri: source.feed.uri, feedName: source.feed.name }
+      : { query: source.query, searchSort: source.sort };
+    const key = JSON.stringify(
+      isFeed ? [userId, channel, source.feed.uri] : [userId, channel, source.query, source.sort],
+    );
+    const saving = discoverySaves.get(key);
+    if (saving) return saving;
+    const task = getTimelineStore()
+      .createTimeline({ userId, channel, options, available: false, updateInterval: isFeed ? 60_000 : 0 })
+      .finally(() => discoverySaves.delete(key));
+    discoverySaves.set(key, task);
+    return task;
+  };
 
   const pruneLocallyInsertedPostIds = () => {
     const now = Date.now();
@@ -282,10 +344,14 @@ export const useBlueskyStore = defineStore("bluesky", () => {
    */
   const forEachBlueskyFeedItem = (userId: string, callback: (post: BlueskyFeedPost) => void) => {
     store.$state.timelines.forEach((timeline) => {
-      if (timeline.userId !== userId || timeline.channel !== "bluesky:homeTimeline") return;
+      if (timeline.userId !== userId) return;
+      if (timeline.channel !== "bluesky:homeTimeline" && !isBlueskyDiscoveryChannel(timeline.channel)) return;
 
       (timeline.posts as BlueskyFeedPost[]).forEach(callback);
       (timeline.pendingNewPosts as BlueskyFeedPost[]).forEach(callback);
+    });
+    openPostLists.forEach((owner, posts) => {
+      if (owner === userId) posts.value.forEach(callback);
     });
   };
 
@@ -328,33 +394,32 @@ export const useBlueskyStore = defineStore("bluesky", () => {
    * Find the locally cached Bluesky feed item with the given app-local id.
    */
   const findBlueskyFeedItemById = (userId: string, feedItemId: string): BlueskyFeedPost | undefined => {
-    for (const timeline of store.$state.timelines) {
-      if (timeline.userId !== userId || timeline.channel !== "bluesky:homeTimeline") continue;
-      const candidates = [...(timeline.posts as BlueskyFeedPost[]), ...(timeline.pendingNewPosts as BlueskyFeedPost[])];
-      const found = candidates.find((post) => resolveBlueskyFeedItemId(post) === feedItemId);
-      if (found) return found;
-    }
-    return undefined;
+    let found: BlueskyFeedPost | undefined;
+    forEachBlueskyFeedItem(userId, (post) => {
+      if (!found && resolveBlueskyFeedItemId(post) === feedItemId) found = post;
+    });
+    return found;
   };
 
   /**
    * Remove local feed items that represent the same native Bluesky repost.
    */
   const removeRepostFeedItemsAcrossTimelines = ({ userId, postUri, repostUri }: BlueskyRepostDeleteTarget) => {
+    const keepNonTargetRepost = (feedItem: BlueskyFeedPost) => {
+      const reason = extractRepostReason(feedItem);
+      const shouldRemove = feedItem.post.uri === postUri && reason?.uri === repostUri;
+      if (shouldRemove) locallyInsertedPostIds.delete(resolveBlueskyFeedItemId(feedItem));
+      return !shouldRemove;
+    };
+
     store.$state.timelines.forEach((timeline) => {
-      if (timeline.userId !== userId || timeline.channel !== "bluesky:homeTimeline") return;
-
-      const keepNonTargetRepost = (feedItem: BlueskyFeedPost) => {
-        const reason = extractRepostReason(feedItem);
-        const shouldRemove = feedItem.post.uri === postUri && reason?.uri === repostUri;
-        if (shouldRemove) {
-          locallyInsertedPostIds.delete(resolveBlueskyFeedItemId(feedItem));
-        }
-        return !shouldRemove;
-      };
-
+      if (timeline.userId !== userId) return;
+      if (timeline.channel !== "bluesky:homeTimeline" && !isBlueskyDiscoveryChannel(timeline.channel)) return;
       timeline.posts = (timeline.posts as BlueskyFeedPost[]).filter(keepNonTargetRepost);
       timeline.pendingNewPosts = (timeline.pendingNewPosts as BlueskyFeedPost[]).filter(keepNonTargetRepost);
+    });
+    openPostLists.forEach((owner, posts) => {
+      if (owner === userId) posts.value = posts.value.filter(keepNonTargetRepost);
     });
   };
 
@@ -403,6 +468,55 @@ export const useBlueskyStore = defineStore("bluesky", () => {
     timeline.addMoreNotifications(filteredNotifications);
   };
 
+  const fetchDiscoveryTimeline = async (target: TimelineStore, cursor?: string) => {
+    let query: BlueskyPostQuery;
+    if (target.channel === "bluesky:customFeed" && target.options.feedUri) {
+      query = { method: "bluesky:getCustomFeed", feed: target.options.feedUri };
+    } else if (target.channel === "bluesky:search" && target.options.query?.trim()) {
+      query = {
+        method: "bluesky:searchPosts",
+        query: target.options.query.trim(),
+        sort: target.options.searchSort ?? "latest",
+      };
+    } else {
+      target.bluesky = {
+        discoveryLoaded: true,
+        discoveryError:
+          target.channel === "bluesky:search" ? "設定で検索条件を指定してください" : "設定でフィードを指定してください",
+      };
+      return;
+    }
+
+    if (discoveryRequests.has(target)) return;
+    const request = captureTimelineRequest(store, getTimelineStore());
+    discoveryRequests.add(target);
+    try {
+      const result = await fetchPostPage(target.userId, query, cursor, cursor ? 20 : 40);
+      if (!request.isCurrent() || !result) return;
+      if (!result.ok) {
+        target.bluesky = {
+          ...target.bluesky,
+          discoveryLoaded: true,
+          discoveryError: cursor ? "次の投稿を取得できませんでした" : "投稿を取得できませんでした",
+        };
+        return;
+      }
+
+      const { feed, cursor: nextCursor } = result.data;
+      syncRepostRecords(feed);
+      // The generator or search service determines the order and eligible replies.
+      target.posts = cursor
+        ? uniqueBlueskyFeedItems([...(target.posts as BlueskyFeedPost[]), ...feed])
+        : uniqueBlueskyFeedItems(feed).slice(0, store.settings.maxPostCount);
+      target.bluesky = {
+        discoveryLoaded: true,
+        cursor: nextCursor === cursor ? undefined : nextCursor,
+      };
+    } finally {
+      discoveryRequests.delete(target);
+    }
+  };
+
   const fetchPosts = async () => {
     const timeline = getTimelineStore();
     const user = timeline.currentUser;
@@ -413,6 +527,10 @@ export const useBlueskyStore = defineStore("bluesky", () => {
 
     const session = user.blueskySession;
     if (!session?.did || needsReconnect(user) || reconnectingUserId.value === user.id) return;
+    if (isBlueskyDiscoveryChannel(timeline.current.channel)) {
+      await fetchDiscoveryTimeline(timeline.current);
+      return;
+    }
     const targetId = timeline.current.id;
     const targetChannel = timeline.current.channel;
 
@@ -445,6 +563,11 @@ export const useBlueskyStore = defineStore("bluesky", () => {
     const request = captureTimelineRequest(store, timeline);
     if (!user || !session?.did || !request.isCurrent() || timeline.current?.channel !== channel) return;
     if (needsReconnect(user) || reconnectingUserId.value === user.id) return;
+    if (isBlueskyDiscoveryChannel(channel)) {
+      const cursor = timeline.current.bluesky?.cursor;
+      if (cursor) await fetchDiscoveryTimeline(timeline.current, cursor);
+      return;
+    }
 
     const result = await ipcInvoke("api", {
       method: methodOfChannel[channel],
@@ -478,46 +601,36 @@ export const useBlueskyStore = defineStore("bluesky", () => {
   };
 
   const like = async ({ uri, cid }: { uri: string; cid: string }) => {
-    const timeline = getTimelineStore();
-    if (!store.timelines[timeline.currentIndex] || !timeline.currentUser?.blueskySession) return;
+    const user = getTimelineStore().currentUser;
+    if (!user) return;
 
-    const result = await ipcInvoke("api", {
-      method: "bluesky:like",
-      did: timeline.currentUser.blueskySession.did,
-      uri,
-      cid,
-    });
-    const res = unwrapApiResult(result, `${cid}のいいね失敗`);
+    const result = await requestForAccount<{ uri: string }>(user.id, { method: "bluesky:like", uri, cid });
+    if (!result) return;
+    const res = unwrapApiResult(result, "Blueskyのいいねに失敗しました");
     if (!res) return;
 
-    const targetPost = currentPosts.value.find((p) => p.post.uri === uri);
-
-    if (!targetPost || !targetPost.post.viewer || !targetPost.post.likeCount) return;
-
-    targetPost.post.viewer.like = res.uri;
-    targetPost.post.likeCount++;
+    forEachBlueskyFeedItem(user.id, ({ post }) => {
+      if (post.uri !== uri || post.viewer?.like === res.uri) return;
+      if (!post.viewer?.like) post.likeCount = (post.likeCount ?? 0) + 1;
+      post.viewer = { ...post.viewer, like: res.uri };
+    });
   };
 
   const deleteLike = async ({ uri }: { uri: string }) => {
-    const timeline = getTimelineStore();
-    if (!store.timelines[timeline.currentIndex] || !timeline.currentUser?.blueskySession) return;
-
-    const result = await ipcInvoke("api", {
-      method: "bluesky:deleteLike",
-      did: timeline.currentUser.blueskySession.did,
-      uri: uri,
-    });
+    const user = getTimelineStore().currentUser;
+    if (!user) return;
+    const result = await requestForAccount<void>(user.id, { method: "bluesky:deleteLike", uri });
+    if (!result) return;
     if (!result.ok) {
-      reportApiError(result, `${uri}のいいね削除失敗`);
+      reportApiError(result, "Blueskyのいいね解除に失敗しました");
       return;
     }
 
-    const targetPost = currentPosts.value.find((p) => p.post.viewer?.like === uri);
-
-    if (!targetPost || !targetPost.post.viewer || !targetPost.post.likeCount) return;
-
-    targetPost.post.viewer.like = undefined;
-    targetPost.post.likeCount--;
+    forEachBlueskyFeedItem(user.id, ({ post }) => {
+      if (post.viewer?.like !== uri) return;
+      delete post.viewer.like;
+      post.likeCount = Math.max(0, (post.likeCount ?? 0) - 1);
+    });
   };
 
   /** Serialize native repost actions per account and post, including duplicate menu selections. */
@@ -709,6 +822,9 @@ export const useBlueskyStore = defineStore("bluesky", () => {
 
     locallyInsertedPostIds.delete(feedItemId);
     removePostAcrossTimelines(store.timelines, userId, feedItemId);
+    openPostLists.forEach((owner, posts) => {
+      if (owner === userId) posts.value = posts.value.filter((post) => resolveBlueskyFeedItemId(post) !== feedItemId);
+    });
     return true;
   };
 
@@ -718,6 +834,11 @@ export const useBlueskyStore = defineStore("bluesky", () => {
     reconnect,
     reconnectFailed,
     reconnectingUserId,
+    getSavedFeeds,
+    resolveFeed,
+    fetchPostPage,
+    saveDiscoveryTimeline,
+    registerPostList,
     fetchPosts,
     fetchOlderPosts,
     setCursor,

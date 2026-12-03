@@ -5,11 +5,13 @@ import { computed, inject, ref, useTemplateRef } from "vue";
 import { formatPostDateTime } from "@/utils/postDate";
 import type { PostAction } from "@/types/post-action";
 import { openPostThreadKey, type ThreadTarget } from "@/types/post-thread";
+import { openBlueskyAuthorKey, type BlueskyAuthor } from "@/types/bluesky-discovery";
 
 const props = defineProps<{
   actions: PostAction[];
   createdAt?: string;
   threadTarget?: ThreadTarget;
+  author?: BlueskyAuthor;
 }>();
 
 const emit = defineEmits<{
@@ -23,11 +25,16 @@ defineExpose({ focusTrigger: () => trigger.value?.focus() });
 
 const formattedCreatedAt = computed(() => formatPostDateTime(props.createdAt));
 const openThread = inject(openPostThreadKey, null);
-const actions = computed<PostAction[]>(() =>
-  openThread && props.threadTarget
-    ? [{ command: "thread", icon: "mingcute:chat-4-line", label: "会話を表示" }, ...props.actions]
-    : props.actions,
-);
+const openAuthor = inject(openBlueskyAuthorKey, null);
+const actions = computed<PostAction[]>(() => [
+  ...(openThread && props.threadTarget
+    ? [{ command: "thread", icon: "mingcute:chat-4-line", label: "会話を表示" }]
+    : []),
+  ...(openAuthor && props.author
+    ? [{ command: "author", icon: "mingcute:user-3-line", label: "このユーザーの投稿" }]
+    : []),
+  ...props.actions,
+]);
 
 /**
  * Emit a selected action command from Element Plus dropdown events.
@@ -35,6 +42,10 @@ const actions = computed<PostAction[]>(() =>
 const selectAction = (command: string | number | object) => {
   if (command === "thread" && openThread && props.threadTarget) {
     openThread(props.threadTarget, trigger.value);
+    return;
+  }
+  if (command === "author" && openAuthor && props.author) {
+    openAuthor(props.author, trigger.value);
     return;
   }
   if (typeof command === "string") {
