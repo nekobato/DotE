@@ -63,6 +63,7 @@ const lineClass = computed(() => {
           ><MisskeyIdentity :text="originUsername" :emojis="noteEmojis"
         /></span>
       </div>
+      <slot name="meta" />
     </div>
     <div class="dote-post-content" :class="[props.lineStyle]">
       <Icon icon="mingcute:refresh-3-line" class="post-type-mark" v-if="props.type === 'quoted'" />
@@ -81,6 +82,7 @@ const lineClass = computed(() => {
         @click="openUserPage(resolvedOriginUser)"
       />
       <div class="text-container" :class="[lineClass]" v-if="isContentVisible">
+        <slot name="marker" />
         <Mfm
           class="cw"
           :text="props.note?.cw || ''"
@@ -106,6 +108,7 @@ const lineClass = computed(() => {
       :currentInstanceUrl="props.currentInstanceUrl"
       :canVote="props.canVote"
     />
+    <slot v-if="isContentVisible && !isTextHide" />
   </div>
 </template>
 

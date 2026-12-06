@@ -4,7 +4,14 @@ import type { ApiErrorPayload, ApiInvokeResult } from "@shared/types/ipc";
 import type { MisskeyNote } from "@shared/types/misskey";
 import { defineStore } from "pinia";
 import type { MastodonToot } from "@/types/mastodon";
-import type { ThreadConversation, ThreadItem, ThreadReplyPage, ThreadResult, ThreadTarget } from "@/types/post-thread";
+import type {
+  ThreadConversation,
+  ThreadItem,
+  ThreadRenotePage,
+  ThreadReplyPage,
+  ThreadResult,
+  ThreadTarget,
+} from "@/types/post-thread";
 import { extractPrimaryRecord } from "@/utils/bluesky";
 import { ipcInvoke } from "@/utils/ipc";
 import {
@@ -18,6 +25,7 @@ import { useTimelineStore } from "./timeline";
 
 const parentLimit = 24;
 const replyLimit = 16;
+const renoteLimit = 16;
 const blueskyDepth = 2;
 
 const unavailable = { status: "unavailable" } as const;
@@ -192,5 +200,26 @@ export const usePostThreadStore = defineStore("postThread", () => {
     return unavailable;
   };
 
-  return { fetchConversation, fetchReplies };
+  const fetchRenotes = async (noteId: string, untilId?: string): Promise<ThreadResult<ThreadRenotePage>> => {
+    const access = getAccess("misskey");
+    if (!access) return unavailable;
+    const { instanceUrl, token } = access;
+    const result = await request<MisskeyNote[]>({
+      method: "misskey:getNoteRenotes",
+      instanceUrl,
+      token,
+      noteId,
+      limit: renoteLimit,
+      untilId,
+    });
+    return mapResult(result, (notes) => {
+      const lastId = notes[notes.length - 1]?.id;
+      return {
+        items: notes.filter((note) => note.renoteId === noteId && !note.isHidden && !note.deletedAt),
+        cursor: notes.length === renoteLimit && lastId !== untilId ? lastId : undefined,
+      };
+    });
+  };
+
+  return { fetchConversation, fetchReplies, fetchRenotes };
 });

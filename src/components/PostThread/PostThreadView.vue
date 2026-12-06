@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { Icon } from "@iconify/vue";
-import { computed, nextTick, onMounted, ref, shallowRef, useTemplateRef } from "vue";
+import { computed, nextTick, onMounted, ref, shallowRef, useId, useTemplateRef } from "vue";
 import ThreadPost from "./ThreadPost.vue";
+import ThreadRenotes from "./ThreadRenotes.vue";
 import ThreadReplies from "./ThreadReplies.vue";
+import ThreadTabs from "./ThreadTabs.vue";
 import { usePostThreadStore } from "@/store/postThread";
-import type { ThreadConversation, ThreadTarget } from "@/types/post-thread";
+import type { ThreadConversation, ThreadTab, ThreadTarget } from "@/types/post-thread";
 
 const { target, backLabel } = defineProps<{ target: ThreadTarget; backLabel: string }>();
 const emit = defineEmits<{ back: [] }>();
@@ -15,6 +17,11 @@ const thread = usePostThreadStore();
 const conversation = shallowRef<ThreadConversation>();
 const loading = ref(false);
 const expandedParents = ref(false);
+const showTabs = computed(() => target.platform === "misskey");
+const selectedTab = ref<ThreadTab>(showTabs.value ? (target.initialTab ?? "replies") : "replies");
+const renotesOpened = ref(selectedTab.value === "renotes");
+const repliesTabId = useId();
+const renotesTabId = useId();
 const state = computed(() => conversation.value?.post.status);
 const focusPost = computed(() => {
   const post = conversation.value?.post;
@@ -24,6 +31,11 @@ const focusPost = computed(() => {
 const parents = computed(() => (conversation.value?.parents.status === "ready" ? conversation.value.parents.data : []));
 const visibleParents = computed(() => (expandedParents.value ? parents.value : parents.value.slice(-3)));
 const replies = computed(() => conversation.value?.replies);
+
+const selectTab = (tab: ThreadTab) => {
+  selectedTab.value = tab;
+  if (tab === "renotes") renotesOpened.value = true;
+};
 
 const load = async () => {
   if (loading.value) return;
@@ -101,23 +113,46 @@ onMounted(() => {
           <span role="status">投稿を取得できませんでした</span>
           <button type="button" class="nn-button size-xsmall" @click="load">再試行</button>
         </div>
-        <section v-if="replies && (state === 'ready' || replies.status === 'ready')" class="group">
-          <h2>返信</h2>
-          <template v-if="replies.status === 'ready'">
-            <ThreadReplies
-              v-if="replies.data.items.length || replies.data.cursor"
-              :platform="target.platform"
-              :parent-id="target.id"
-              :initial="replies.data"
-            />
-            <p v-else class="status">表示できる返信はありません</p>
-          </template>
-          <p v-else-if="replies.status === 'unavailable'" class="status">返信は表示できません</p>
-          <div v-else class="feedback">
-            <span role="status">返信を取得できませんでした</span>
-            <button type="button" class="nn-button size-xsmall" :disabled="loading" @click="load">再試行</button>
-          </div>
-        </section>
+        <ThreadTabs
+          v-if="showTabs"
+          :selected="selectedTab"
+          :replies-id="repliesTabId"
+          :renotes-id="renotesTabId"
+          @select="selectTab"
+        />
+        <div
+          v-show="selectedTab === 'replies'"
+          :role="showTabs ? 'tabpanel' : undefined"
+          :aria-labelledby="showTabs ? repliesTabId : undefined"
+          :tabindex="showTabs ? 0 : undefined"
+        >
+          <section v-if="replies && (state === 'ready' || replies.status === 'ready')" class="group">
+            <h2 v-if="!showTabs">返信</h2>
+            <template v-if="replies.status === 'ready'">
+              <ThreadReplies
+                v-if="replies.data.items.length || replies.data.cursor"
+                :platform="target.platform"
+                :parent-id="target.id"
+                :initial="replies.data"
+              />
+              <p v-else class="status">表示できる返信はありません</p>
+            </template>
+            <p v-else-if="replies.status === 'unavailable'" class="status">返信は表示できません</p>
+            <div v-else class="feedback">
+              <span role="status">返信を取得できませんでした</span>
+              <button type="button" class="nn-button size-xsmall" :disabled="loading" @click="load">再試行</button>
+            </div>
+          </section>
+        </div>
+        <div
+          v-if="showTabs"
+          v-show="selectedTab === 'renotes'"
+          role="tabpanel"
+          :aria-labelledby="renotesTabId"
+          tabindex="0"
+        >
+          <ThreadRenotes v-if="renotesOpened" :note-id="target.id" />
+        </div>
       </template>
     </div>
   </section>

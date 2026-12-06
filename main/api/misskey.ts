@@ -536,7 +536,7 @@ type NoteRequest = {
 };
 
 const requestNote = <T>(
-  endpoint: "show" | "conversation" | "replies",
+  endpoint: "show" | "conversation" | "replies" | "renotes",
   { instanceUrl, token, noteId, limit, untilId }: NoteRequest & { limit?: number; untilId?: string },
 ) => {
   const url = new URL(`/api/notes/${endpoint}`, instanceUrl).toString();
@@ -555,6 +555,9 @@ export const misskeyGetNoteConversation = (params: NoteRequest & { limit: number
 
 export const misskeyGetNoteReplies = (params: NoteRequest & { limit: number; untilId?: string }) =>
   requestNote<MisskeyNote[]>("replies", params);
+
+export const misskeyGetNoteRenotes = (params: NoteRequest & { limit: number; untilId?: string }) =>
+  requestNote<MisskeyNote[]>("renotes", params);
 
 export const misskeyGetMeta = async ({ instanceUrl }: { instanceUrl: string }) => {
   const url = new URL(`/api/meta`, instanceUrl).toString();
