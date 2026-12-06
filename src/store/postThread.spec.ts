@@ -173,6 +173,49 @@ describe("post conversation", () => {
   });
 });
 
+describe("Misskey Renote pages", () => {
+  it("paginates from the last returned note while excluding hidden, deleted, and unrelated notes", async () => {
+    useAccount("misskey");
+    const renotes = Array.from({ length: 16 }, (_, index) => note("renote-" + index, { renoteId: "original" }));
+    renotes[0].renoteId = "unrelated";
+    renotes[1].deletedAt = "2026-12-06T00:00:00.000Z";
+    renotes[15].isHidden = true;
+    invoke.mockResolvedValueOnce(ready(renotes)).mockResolvedValueOnce(ready(renotes));
+
+    const thread = usePostThreadStore();
+    expect(await thread.fetchRenotes("original")).toEqual({
+      status: "ready",
+      data: { items: renotes.slice(2, 15), cursor: "renote-15" },
+    });
+    expect(await thread.fetchRenotes("original", "renote-15")).toEqual({
+      status: "ready",
+      data: { items: renotes.slice(2, 15) },
+    });
+    expect(invoke).toHaveBeenLastCalledWith("api", {
+      method: "misskey:getNoteRenotes",
+      instanceUrl: "https://example.test",
+      token: "fixture",
+      noteId: "original",
+      limit: 16,
+      untilId: "renote-15",
+    });
+  });
+
+  it("uses the existing error states, and requires a selected Misskey account", async () => {
+    useAccount("mastodon");
+    const thread = usePostThreadStore();
+    expect(await thread.fetchRenotes("original")).toEqual({ status: "unavailable" });
+    expect(invoke).not.toHaveBeenCalled();
+
+    useAccount("misskey");
+    invoke
+      .mockResolvedValueOnce({ ok: false, error: { status: 503 } })
+      .mockResolvedValueOnce({ ok: false, error: { status: 400, bodyPreview: '{"error":{"code":"NO_SUCH_NOTE"}}' } });
+    expect(await thread.fetchRenotes("original")).toEqual({ status: "error" });
+    expect(await thread.fetchRenotes("original")).toEqual({ status: "unavailable" });
+  });
+});
+
 describe("quote targets", () => {
   it("opens a pure Misskey Renote at the original, and a reply with a quote at the reply", () => {
     const source = note("source");

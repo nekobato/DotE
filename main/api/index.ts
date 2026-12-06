@@ -24,6 +24,7 @@ export const apiRequest = {
   ["misskey:getNote"]: misskeyRequest.misskeyGetNote,
   ["misskey:getNoteConversation"]: misskeyRequest.misskeyGetNoteConversation,
   ["misskey:getNoteReplies"]: misskeyRequest.misskeyGetNoteReplies,
+  ["misskey:getNoteRenotes"]: misskeyRequest.misskeyGetNoteRenotes,
   ["misskey:getNoteState"]: misskeyNoteManagement.misskeyGetNoteState,
   ["misskey:favoriteNote"]: misskeyNoteManagement.misskeyFavoriteNote,
   ["misskey:unfavoriteNote"]: misskeyNoteManagement.misskeyUnfavoriteNote,

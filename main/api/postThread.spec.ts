@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { blueskyGetPostThread } from "./bluesky";
 import { mastodonGetStatusContext } from "./mastodon";
-import { misskeyGetNoteConversation, misskeyGetNoteReplies } from "./misskey";
+import { misskeyGetNoteConversation, misskeyGetNoteRenotes, misskeyGetNoteReplies } from "./misskey";
 
 const { fetch, restore, getPostThread } = vi.hoisted(() => ({
   fetch: vi.fn(),
@@ -42,6 +42,25 @@ describe("conversation API requests", () => {
     await mastodonGetStatusContext({ instanceUrl: "https://mastodon.example", token: "fixture", id: "123" });
     expect(fetch).toHaveBeenCalledWith("https://mastodon.example/api/v1/statuses/123/context", {
       headers: { "content-type": "application/json", Authorization: "Bearer fixture" },
+    });
+  });
+
+  it("requests the next Misskey Renote page with the selected account", async () => {
+    await misskeyGetNoteRenotes({
+      instanceUrl: "https://misskey.example",
+      token: "fixture",
+      noteId: "original",
+      limit: 16,
+      untilId: "older",
+    });
+
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(fetch.mock.calls[0][0]).toBe("https://misskey.example/api/notes/renotes");
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({
+      i: "fixture",
+      noteId: "original",
+      limit: 16,
+      untilId: "older",
     });
   });
 

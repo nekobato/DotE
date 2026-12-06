@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { Icon } from "@iconify/vue";
 import type { MisskeyNote, MisskeyNoteProps } from "@shared/types/misskey";
-import { computed, toRef } from "vue";
+import { computed, inject, toRef } from "vue";
 import { useMisskeyNote } from "@/composables/useMisskeyNote";
 import { useMisskeyReactions } from "@/composables/useMisskeyReactions";
 import { usePostActions } from "@/composables/usePostActions";
+import { openPostThreadKey } from "@/types/post-thread";
 import { resolvePostCreatedAt } from "@/utils/postDate";
 import { misskeyThreadTarget } from "@/utils/postThread";
 import MisskeyNoteContent from "./MisskeyNoteContent.vue";
@@ -43,6 +44,7 @@ const { reactions, isReacted } = useMisskeyReactions(postRef, emojisRef);
 
 const postCreatedAt = computed(() => resolvePostCreatedAt(props.post));
 const threadTarget = computed(() => misskeyThreadTarget(props.post));
+const openThread = inject(openPostThreadKey, null);
 const showQuote = computed(() => props.showEmbeddedQuote || postType.value !== "quote");
 const visibleAttachments = computed(() => (showQuote.value || props.post.files?.length ? postAttachments.value : []));
 
@@ -62,6 +64,10 @@ const refreshPost = () => {
 
 const openPost = () => {
   openPostAction(props.post.id);
+};
+
+const openRenotes = (event: MouseEvent) => {
+  openThread?.({ ...threadTarget.value, initialTab: "renotes" }, event.currentTarget as HTMLButtonElement);
 };
 
 const openUserPage = (user: MisskeyNote["user"]) => {
@@ -169,14 +175,39 @@ if (props.subscribeToUpdates) setupStreamSubscription();
       <PostAttachments :attachments="visibleAttachments" />
     </PostAttachmentsContainer>
     <div class="note-stats" v-if="displayNote.repliesCount != null || displayNote.renoteCount != null">
-      <span class="stat" v-if="displayNote.repliesCount != null">
-        <Icon icon="mingcute:message-2-line" :aria-hidden="true" />
-        返信 <span class="count">{{ displayNote.repliesCount }}</span>
+      <span
+        v-if="displayNote.repliesCount != null"
+        class="stat"
+        role="img"
+        :aria-label="`返信 ${displayNote.repliesCount}件`"
+        title="返信数"
+      >
+        <Icon icon="mingcute:message-2-line" aria-hidden="true" />
+        <span class="count" aria-hidden="true">{{ displayNote.repliesCount }}</span>
       </span>
-      <span class="stat" v-if="displayNote.renoteCount != null" title="Renoteと引用の合計">
-        <Icon icon="mingcute:repeat-fill" :aria-hidden="true" />
-        Renote・引用 <span class="count">{{ displayNote.renoteCount }}</span>
-      </span>
+      <template v-if="displayNote.renoteCount != null">
+        <button
+          v-if="openThread && props.showActions && threadTarget.id"
+          class="stat is-button"
+          type="button"
+          :aria-label="`Renote・引用を表示（${displayNote.renoteCount}件）`"
+          title="Renote・引用を表示"
+          @click="openRenotes"
+        >
+          <Icon icon="mingcute:repeat-fill" aria-hidden="true" />
+          <span class="count" aria-hidden="true">{{ displayNote.renoteCount }}</span>
+        </button>
+        <span
+          v-else
+          class="stat"
+          role="img"
+          :aria-label="`Renote・引用 合計${displayNote.renoteCount}件`"
+          title="Renoteと引用の合計"
+        >
+          <Icon icon="mingcute:repeat-fill" aria-hidden="true" />
+          <span class="count" aria-hidden="true">{{ displayNote.renoteCount }}</span>
+        </span>
+      </template>
     </div>
     <div class="reactions" v-if="props.showReactions && reactions.length">
       <button
@@ -239,6 +270,7 @@ if (props.subscribeToUpdates) setupStreamSubscription();
   display: flex;
   flex-wrap: wrap;
   gap: 4px 12px;
+  align-items: center;
   margin-top: 4px;
   color: var(--dote-color-ink-t5);
   font-size: var(--font-size-12);
@@ -253,6 +285,34 @@ if (props.subscribeToUpdates) setupStreamSubscription();
     > svg {
       width: 14px;
       height: 14px;
+    }
+  }
+
+  .is-button {
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    background-color: transparent;
+    border: 0;
+    border-radius: 4px;
+    cursor: pointer;
+
+    @media (hover: hover) {
+      &:hover {
+        color: light-dark(var(--color-text-link-hover), var(--color-blue));
+      }
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--color-blue);
+      outline-offset: 1px;
+    }
+
+    @media (pointer: coarse) {
+      min-width: 40px;
+      min-height: 40px;
     }
   }
 

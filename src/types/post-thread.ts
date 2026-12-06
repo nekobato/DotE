@@ -13,11 +13,14 @@ export type ThreadTarget = {
   platform: InstanceType;
   id: string;
   preview?: ThreadPost;
+  initialTab?: ThreadTab;
 };
 
+export type ThreadTab = "replies" | "renotes";
 export type ThreadItem = { id: string; post?: ThreadPost };
 export type ThreadReply = ThreadItem & { replies?: ThreadReply[]; hasMoreReplies?: boolean };
 export type ThreadReplyPage = { items: ThreadReply[]; cursor?: string };
+export type ThreadRenotePage = { items: MisskeyNote[]; cursor?: string };
 
 export type ThreadResult<T> = { status: "ready"; data: T } | { status: "error" | "unavailable" };
 export type ThreadConversation = {
