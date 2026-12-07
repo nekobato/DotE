@@ -471,6 +471,7 @@ export const misskeyCreateNote = async ({
   renoteId,
   poll,
   fileIds,
+  timeout,
 }: {
   instanceUrl: string;
   token: string;
@@ -482,14 +483,16 @@ export const misskeyCreateNote = async ({
   noExtractHashtags?: boolean;
   noExtractEmojis?: boolean;
   noExtractLinks?: boolean;
-  replyId?: string;
-  renoteId?: string;
+  replyId?: string | null;
+  renoteId?: string | null;
   poll?: MisskeyPollInput | null;
   fileIds?: string[];
+  timeout?: number;
 }) => {
   const url = new URL(`/api/notes/create`, instanceUrl).toString();
   return requestJson(url, {
     method: "POST",
+    timeout,
     headers: baseHeader,
     body: JSON.stringify({
       i: token,

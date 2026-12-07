@@ -3,6 +3,7 @@ import { ipcInvoke } from "@/utils/ipc";
 import { defineStore } from "pinia";
 import { computed } from "vue";
 import { DotEPost, TimelineStore, toTimelineStore, useStore } from ".";
+import type { PublishedPost } from "@shared/types/postDraft";
 import type { Timeline, InstanceStore } from "@shared/types/store";
 import { MastodonNotification } from "@/types/mastodon";
 import type { BlueskyNotification } from "@/types/bluesky";
@@ -27,6 +28,7 @@ export const useTimelineStore = defineStore("timeline", () => {
   const current = computed(() => store.$state.timelines.find((timeline) => timeline.available));
   const currentIndex = computed(() => store.$state.timelines.findIndex((timeline) => timeline.available));
   const timelines = computed(() => store.$state.timelines);
+  const localPublicationIds = new WeakMap<TimelineStore, Set<string>>();
   let lastReadSaveTimer: ReturnType<typeof setTimeout> | undefined;
   const notificationReadTasks = new Map<string, Promise<boolean>>();
   const timelineSaveTasks = new Map<string, Promise<void>>();
@@ -191,17 +193,95 @@ export const useTimelineStore = defineStore("timeline", () => {
   });
   const isCurrentNotificationTimeline = computed(() => isNotificationChannel(getCurrentTimeline()?.channel));
 
+  const postTimestamp = (post: DotEPost) => {
+    if ("createdAt" in post) return Date.parse(post.createdAt);
+    if ("created_at" in post) return Date.parse(post.created_at);
+    return 0;
+  };
+
+  // Retain the relative order supplied by the server when placing an unconfirmed local item.
+  const insertByTimestamp = (posts: DotEPost[], post: DotEPost) => {
+    const timestamp = postTimestamp(post);
+    const index = posts.findIndex((item) => postTimestamp(item) < timestamp);
+    return index === -1 ? [...posts, post] : [...posts.slice(0, index), post, ...posts.slice(index)];
+  };
+
+  const newestServerPostId = () => {
+    const timeline = getCurrentTimeline();
+    if (!timeline) return;
+    const local = localPublicationIds.get(timeline);
+    return timeline.posts.find((post) => !local?.has(post.id))?.id;
+  };
+
+  const insertPublishedPost = (receipt: Exclude<PublishedPost, { platform: "bluesky" }>) => {
+    const timeline = getCurrentTimeline();
+    if (
+      !timeline ||
+      timeline.channel !== receipt.platform + ":homeTimeline" ||
+      currentUser.value?.id !== receipt.context.userId ||
+      currentInstance.value?.id !== receipt.context.instanceId ||
+      currentInstance.value?.type !== receipt.platform ||
+      (receipt.platform === "mastodon" && receipt.post.visibility === "direct")
+    )
+      return;
+
+    const post = receipt.post;
+    if (timeline.posts.some(({ id }) => id === post.id) || timeline.pendingNewPosts.some(({ id }) => id === post.id))
+      return;
+    const local = localPublicationIds.get(timeline) ?? new Set<string>();
+    local.add(post.id);
+    localPublicationIds.set(timeline, local);
+    if (timeline.readmoreLocked) {
+      timeline.pendingNewPosts = insertByTimestamp(timeline.pendingNewPosts, post);
+      return;
+    }
+    timeline.posts = insertByTimestamp(timeline.posts, post).slice(0, store.settings.maxPostCount);
+  };
+
   const setPosts = (posts: DotEPost[]) => {
     const timeline = getCurrentTimeline();
     if (!timeline) return;
+    const local = localPublicationIds.get(timeline);
+    if (local?.size) {
+      const confirmed = new Set(posts.map(({ id }) => id));
+      confirmed.forEach((id) => local.delete(id));
+      posts = timeline.posts.filter((post) => local.has(post.id)).reduce(insertByTimestamp, uniquePostsById(posts));
+      timeline.pendingNewPosts = timeline.pendingNewPosts.filter((post) => !confirmed.has(post.id));
+    }
     timeline.posts = posts;
-    if (!timeline.readmoreLocked) {
-      resetReadmoreState(timeline);
+    if (!timeline.readmoreLocked) resetReadmoreState(timeline);
+    if (store.settings.maxPostCount < timeline.posts.length) {
+      timeline.posts = timeline.posts.slice(0, store.settings.maxPostCount);
+    }
+  };
+
+  const mergeFetchedPosts = (posts: DotEPost[]) => {
+    const timeline = getCurrentTimeline();
+    if (!timeline) return;
+    const local = localPublicationIds.get(timeline);
+    if (!local?.size) {
+      const incoming = posts.filter((post) => !timeline.posts.some(({ id }) => id === post.id));
+      if (timeline.readmoreLocked) queuePendingPosts(incoming);
+      else setPosts([...incoming, ...timeline.posts]);
+      return;
     }
 
-    if (store.$state.settings.maxPostCount < timeline.posts.length) {
-      timeline.posts = timeline.posts.slice(0, store.$state.settings.maxPostCount);
+    if (!timeline.readmoreLocked) {
+      const previous = timeline.posts.filter(({ id }) => !local.has(id));
+      setPosts([...posts, ...previous]);
+      return;
     }
+
+    const byId = new Map(posts.map((post) => [post.id, post]));
+    const visible = new Set(timeline.posts.map(({ id }) => id));
+    const unconfirmed = timeline.pendingNewPosts.filter(({ id }) => local.has(id) && !byId.has(id));
+    const pending = timeline.pendingNewPosts.filter(({ id }) => !local.has(id));
+    byId.forEach((_, id) => local.delete(id));
+    timeline.posts = timeline.posts.map((post) => byId.get(post.id) ?? post);
+    timeline.pendingNewPosts = unconfirmed.reduce(
+      insertByTimestamp,
+      uniquePostsById([...posts, ...pending]).filter(({ id }) => !visible.has(id)),
+    );
   };
 
   const setNotifications = (
@@ -550,6 +630,7 @@ export const useTimelineStore = defineStore("timeline", () => {
   const removePost = (postId: string) => {
     const timeline = getCurrentTimeline();
     if (!timeline?.posts) return;
+    localPublicationIds.get(timeline)?.delete(postId);
     timeline.posts = timeline.posts.filter((post: DotEPost) => post.id !== postId) as DotEPost[];
     if (timeline.pendingNewPosts.length) {
       timeline.pendingNewPosts = timeline.pendingNewPosts.filter((post: DotEPost) => post.id !== postId) as DotEPost[];
@@ -611,6 +692,9 @@ export const useTimelineStore = defineStore("timeline", () => {
     addNewNotification,
     addMoreNotifications,
     setPosts,
+    insertPublishedPost,
+    newestServerPostId,
+    mergeFetchedPosts,
     setNotifications,
     setMastodonNotificationReadMarker,
     setLastReadId,

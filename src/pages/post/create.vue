@@ -5,9 +5,9 @@ import BlueskyPost from "@/components/PostItem/BlueskyPost.vue";
 import MastodonToot from "@/components/PostItem/MastodonToot.vue";
 import MisskeyNote from "@/components/PostItem/MisskeyNote.vue";
 import EmojiPicker from "@/components/EmojiPicker.vue";
+import { postDraftRequest, usePostDraft } from "@/composables/usePostDraft";
 import { usePostSubmitShortcut } from "@/composables/usePostSubmitShortcut";
 import type { BlueskyPost as BlueskyPostType } from "@/types/bluesky";
-import { toBlueskyFeedPost, type BlueskyReplyRef } from "@/utils/bluesky";
 import type { MastodonToot as MastodonTootType, MediaAttachment as MastodonMediaAttachment } from "@/types/mastodon";
 import { ipcInvoke, ipcSend } from "@/utils/ipc";
 import { AppBskyFeedDefs } from "@atproto/api";
@@ -17,21 +17,21 @@ import type { MisskeyEntities, MisskeyNote as MisskeyNoteType } from "@shared/ty
 import type { Instance, Settings, Timeline, User } from "@shared/types/store";
 import { ElAvatar, ElInput } from "element-plus";
 import { computed, nextTick, onBeforeUnmount, onMounted, PropType, reactive, ref, watch } from "vue";
+import {
+  isPostResultUnresolved,
+  postDraftContextKey,
+  type PostComposerPayload,
+  type PostDraftContext,
+  type PostDraftResult,
+  type PostDraftSummary,
+  type PostFailure,
+  type PostRequest,
+} from "@shared/types/postDraft";
 import type { ApiInvokeResult } from "@shared/types/ipc";
 import { normalizeBlueskyPostLanguages } from "@shared/bluesky-post-languages";
 import { createMisskeyPollDraft, normalizeMisskeyPoll } from "@shared/misskey-poll";
 import MisskeyPollEditor from "@/components/misskey/MisskeyPollEditor.vue";
 import { resolveMisskeyNote } from "@/utils/misskey";
-
-type PageProps = {
-  post?: MisskeyNoteType | MastodonTootType | BlueskyPostType;
-  emojis?: MisskeyEntities.EmojiSimple[];
-  mode?: "boost" | "reply" | "quote";
-  replyToId?: string;
-  blueskyReplyTo?: BlueskyReplyRef;
-  timelineId?: string;
-  userId?: string;
-};
 
 type UploadStatus = "ready" | "uploading" | "processing" | "uploaded" | "failed";
 
@@ -90,7 +90,6 @@ const submitTextMap = {
 
 const BLUESKY_IMAGE_MAX_COUNT = 4;
 const BLUESKY_IMAGE_MAX_BYTES = 1_000_000;
-const BLUESKY_CREATED_POST_FETCH_RETRY_DELAYS_MS = [0, 500, 1_000, 1_500, 2_500, 4_000] as const;
 const MASTODON_MEDIA_PROCESSING_TIMEOUT_MS = 120_000;
 const MASTODON_MEDIA_PROCESSING_RETRY_DELAYS_MS = [1_000, 2_000, 3_000, 5_000] as const;
 const imageExtensionMimeTypes: Record<string, string> = {
@@ -120,13 +119,15 @@ const imageMimeTypeExtensions: Record<string, string> = {
 
 const props = defineProps({
   data: {
-    type: Object as PropType<PageProps>,
+    type: Object as PropType<PostComposerPayload>,
     required: true,
   },
 });
 
+const emit = defineEmits<{ openDraft: [payload: PostComposerPayload] }>();
 const state = reactive({
   user: undefined as User | undefined,
+  accounts: [] as { id: string; label: string }[],
   timeline: undefined as Timeline | undefined,
   instance: undefined as Instance | undefined,
   settings: undefined as Settings | undefined,
@@ -152,6 +153,7 @@ const textInputRef = ref<TextInputRef | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const attachments = ref<AttachmentItem[]>([]);
 const pendingAttachmentReads = ref(0);
+const attachmentReads = new Set<Promise<void>>();
 let postContextRequestId = 0;
 let composerGeneration = 0;
 let disposed = false;
@@ -367,6 +369,11 @@ const loadPostContext = async () => {
   const timeline = resolvePostTimeline(timelines);
   const user = resolvePostUser(users, timeline);
   state.settings = settings;
+  state.accounts = users.map(({ id, name, instanceId }) => ({
+    id,
+    label:
+      name + "@" + (instances.find((instance) => instance.id === instanceId)?.url.replace(/^https?:\/\//, "") ?? ""),
+  }));
   state.timeline = timeline;
   state.user = user;
   state.instance = instances.find((instance) => instance.id === user?.instanceId);
@@ -505,13 +512,160 @@ const submitType = computed(() => {
   return "post";
 });
 
+const draftContext = computed<PostDraftContext | undefined>(() => {
+  if (!state.user || !state.instance || isBoostMode.value) return;
+  const owner = { userId: state.user.id, instanceId: state.instance.id };
+  if (isReplyMode.value) {
+    const targetId = state.instance.type === "bluesky" ? blueskyReplyTo.value?.parent.uri : replyToId.value;
+    return targetId ? { ...owner, mode: "reply", targetId } : undefined;
+  }
+  const target = props.data.post;
+  if (!target) return { ...owner, mode: "post" };
+  const targetId =
+    state.instance.type === "bluesky"
+      ? (target as BlueskyPostType).uri
+      : state.instance.type === "misskey"
+        ? resolveMisskeyNote(target as MisskeyNoteType).id
+        : undefined;
+  return targetId ? { ...owner, mode: "quote", targetId } : undefined;
+});
+
+const draft = usePostDraft({
+  snapshot: () => {
+    const context = draftContext.value;
+    if (!context) return;
+    return {
+      context,
+      source: {
+        post: props.data.post,
+        replyToId: props.data.replyToId,
+        blueskyReplyTo: props.data.blueskyReplyTo,
+        timelineId: props.data.timelineId ?? state.timeline?.id,
+      },
+      content: {
+        text: text.value,
+        cw: textCw.value,
+        misskey: {
+          visibility: misskeyVisibility.value,
+          localOnly: misskeyLocalOnly.value,
+          noExtractMentions: misskeyNoExtractMentions.value,
+          noExtractHashtags: misskeyNoExtractHashtags.value,
+          noExtractEmojis: misskeyNoExtractEmojis.value,
+          noExtractLinks: misskeyNoExtractLinks.value,
+          poll: hasMisskeyPoll.value
+            ? { ...misskeyPollDraft.value, choices: [...misskeyPollDraft.value.choices] }
+            : null,
+        },
+        mastodon: {
+          visibility: mastodonVisibility.value,
+          sensitive: mastodonSensitive.value,
+          language: mastodonLanguage.value,
+        },
+        blueskyLanguages: blueskyLanguages.value,
+        attachments: attachments.value.map(({ id, name, type, size, altText, aspectRatio, fileDataBase64 }) => ({
+          id,
+          name,
+          type,
+          size,
+          altText,
+          aspectRatio,
+          fileDataBase64,
+        })),
+      },
+    };
+  },
+  restore: ({ content, platform }) => {
+    const { misskey, mastodon } = content;
+    text.value = content.text;
+    textCw.value = content.cw;
+    misskeyVisibility.value = misskey.visibility;
+    misskeyLocalOnly.value = misskey.localOnly;
+    misskeyNoExtractMentions.value = misskey.noExtractMentions;
+    misskeyNoExtractHashtags.value = misskey.noExtractHashtags;
+    misskeyNoExtractEmojis.value = misskey.noExtractEmojis;
+    misskeyNoExtractLinks.value = misskey.noExtractLinks;
+    hasMisskeyPoll.value = misskey.poll !== null;
+    misskeyPollDraft.value = misskey.poll ?? createMisskeyPollDraft();
+    mastodonVisibility.value = mastodon.visibility;
+    mastodonSensitive.value = mastodon.sensitive;
+    mastodonLanguage.value = mastodon.language;
+    blueskyLanguages.value = content.blueskyLanguages;
+    showMisskeyOptions.value =
+      platform === "misskey" &&
+      Boolean(
+        content.cw ||
+        misskey.visibility ||
+        misskey.localOnly ||
+        misskey.noExtractMentions ||
+        misskey.noExtractHashtags ||
+        misskey.noExtractEmojis ||
+        misskey.noExtractLinks,
+      );
+    showMastodonOptions.value =
+      platform === "mastodon" && Boolean(content.cw || mastodon.sensitive || mastodon.language);
+    clearAttachments();
+    attachments.value = content.attachments.map((item) => {
+      if (item.fileDataBase64 === undefined) {
+        return { ...item, status: "failed", error: "添付ファイルを読み込めませんでした。追加し直してください" };
+      }
+      const previewUrl = item.type.startsWith("image/")
+        ? URL.createObjectURL(
+            new Blob([Uint8Array.from(atob(item.fileDataBase64), (character) => character.charCodeAt(0))], {
+              type: item.type,
+            }),
+          )
+        : undefined;
+      return { ...item, status: "ready", previewUrl };
+    });
+  },
+});
+const { ready: draftReady, restored: draftRestored, status: draftStatus, storageError: draftStorageError } = draft;
+const showDrafts = ref(false);
+const savedDrafts = ref<PostDraftSummary[]>([]);
+const draftListError = ref("");
+const confirmRecovery = ref<"retry" | "discard" | null>(null);
+const checkingResult = ref(false);
+const isUnresolved = computed(() => isPostResultUnresolved(draftStatus.value));
+const isFormLocked = computed(() => !draftReady.value || state.post.isSending || isUnresolved.value);
+const isRetrying = computed(() => state.post.isSending && (draftStatus.value === "failed" || isUnresolved.value));
+const loadingText = computed(() =>
+  hasUploadingAttachments.value ? "添付をアップロード中…" : isRetrying.value ? "再送中…" : "投稿中…",
+);
+const submitLabel = computed(() =>
+  draftStatus.value === "failed" || draftStatus.value === "unposted" ? "再送" : submitTextMap[submitType.value],
+);
+const missingAttachments = computed(() => attachments.value.some((item) => item.fileDataBase64 === undefined));
+
+const failureMessage: Record<PostFailure, string> = {
+  auth: "投稿先で再接続してから再送してください",
+  validation: "投稿内容や設定を確認してから再送してください",
+  media: "添付ファイルを確認してから再送してください",
+  "rate-limit": "時間をおいてから再送してください",
+  rejected: "投稿先で投稿が拒否されました",
+  preparation: "投稿の準備に失敗しました。通信状態を確認してから再送してください",
+};
+const unknownStatusLabel = computed(() => {
+  if (checkingResult.value) return "投稿結果を確認中…";
+  if (draftStatus.value === "unposted") return "投稿先に記録が見つかりませんでした";
+  if (draftStatus.value === "pending" || draftStatus.value === "retrying") return "投稿結果を待っています";
+  return "投稿結果を確認できません";
+});
+
 const canSubmit = computed(() => {
-  if (!state.user || !state.instance || state.post.isSending || pendingAttachmentReads.value > 0) {
+  if (
+    !state.user ||
+    !state.instance ||
+    !draftReady.value ||
+    state.post.isSending ||
+    checkingResult.value ||
+    pendingAttachmentReads.value > 0
+  ) {
     return false;
   }
-  if (hasUploadingAttachments.value || hasFailedAttachments.value) {
-    return false;
-  }
+  if (draftStatus.value === "unposted") return true;
+  if (isUnresolved.value || (isReplyMode.value && !draftContext.value)) return false;
+  if (hasUploadingAttachments.value || missingAttachments.value) return false;
+  if (hasFailedAttachments.value && draftStatus.value !== "failed") return false;
 
   if (
     submitType.value === "note" ||
@@ -1021,18 +1175,28 @@ const addAttachment = async (file: File, operation = captureComposerOperation())
   }
 };
 
+const attachFiles = async (files: File[], operation: ComposerOperation) => {
+  const work = (async () => {
+    for (const file of files) await addAttachment(file, operation);
+  })();
+  attachmentReads.add(work);
+  try {
+    await work;
+  } finally {
+    attachmentReads.delete(work);
+  }
+};
+
 const onSelectFiles = async (event: Event) => {
   const operation = captureComposerOperation();
-  if (state.post.isSending) return;
+  if (isFormLocked.value) return;
   const target = event.target as HTMLInputElement;
   const files = Array.from(target.files ?? []);
   target.value = "";
   if (!files.length) return;
   if (!canUseAttachments.value) return;
 
-  for (const file of files) {
-    await addAttachment(file, operation);
-  }
+  await attachFiles(files, operation);
 };
 
 /**
@@ -1056,15 +1220,13 @@ const extractClipboardImageFiles = (clipboardData: DataTransfer | null): File[] 
  */
 const onPaste = async (event: ClipboardEvent) => {
   const operation = captureComposerOperation();
-  if (state.post.isSending || isBoostMode.value || !canUseAttachments.value) return;
+  if (isFormLocked.value || isBoostMode.value || !canUseAttachments.value) return;
 
   const imageFiles = extractClipboardImageFiles(event.clipboardData);
   if (!imageFiles.length) return;
 
   event.preventDefault();
-  for (const file of imageFiles) {
-    await addAttachment(file, operation);
-  }
+  await attachFiles(imageFiles, operation);
 };
 
 const openFilePicker = () => {
@@ -1072,7 +1234,7 @@ const openFilePicker = () => {
 };
 
 const removeAttachment = (id: string) => {
-  if (state.post.isSending) return;
+  if (isFormLocked.value) return;
   const target = attachments.value.find((item) => item.id === id);
   if (target?.previewUrl) {
     URL.revokeObjectURL(target.previewUrl);
@@ -1084,7 +1246,7 @@ const removeAttachment = (id: string) => {
  * Retry a failed attachment upload or resume Mastodon media processing checks.
  */
 const retryAttachment = async (id: string) => {
-  if (state.post.isSending) return;
+  if (isFormLocked.value) return;
   const item = attachments.value.find((attachment) => attachment.id === id);
   if (!item || item.status !== "failed") return;
   if (state.instance?.type !== "mastodon") return;
@@ -1093,20 +1255,150 @@ const retryAttachment = async (id: string) => {
   await uploadMastodonMedia(item);
 };
 
+const flushDraft = async () => {
+  while (attachmentReads.size) await Promise.allSettled(attachmentReads);
+  return draft.flush();
+};
+
+const applyPostResult = (result: PostDraftResult, operation: ComposerOperation) => {
+  if (!isCurrentOperation(operation)) return;
+  draft.applyResult(result);
+  confirmRecovery.value = null;
+  if (result.status === "succeeded") {
+    resetComposerState();
+    ipcSend("post:close");
+  }
+};
+
+const sendSavedDraft = async (operation: ComposerOperation, request: PostRequest) => {
+  assertCurrentOperation(operation);
+  const context = draftContext.value;
+  const revision = draft.version.value;
+  if (!context || !revision) throw new Error("下書きを保存できませんでした");
+  let result: PostDraftResult;
+  try {
+    result = await postDraftRequest<"publish">({ action: "publish", context, revision, request });
+  } catch {
+    if (isCurrentOperation(operation)) {
+      draft.applyResult({ status: "unknown" });
+      await draft.load(context);
+    }
+    return;
+  }
+  applyPostResult(result, operation);
+};
+
+const markPreparationFailure = async (operation: ComposerOperation, failure: PostFailure) => {
+  if (!isCurrentOperation(operation)) return;
+  const context = draftContext.value;
+  const revision = draft.version.value;
+  if (!context || !revision) return;
+  draft.applyResult({ status: "failed", failure });
+  await postDraftRequest<"fail">({ action: "fail", context, revision, failure });
+};
+
+const retryUnresolvedPost = async () => {
+  const context = draftContext.value;
+  const revision = draft.version.value;
+  if (!context || !revision || state.post.isSending || checkingResult.value) return;
+  const operation = captureComposerOperation();
+  state.post.isSending = true;
+  state.post.error = "";
+  try {
+    applyPostResult(await postDraftRequest<"retry">({ action: "retry", context, revision }), operation);
+  } catch {
+    if (isCurrentOperation(operation)) {
+      draft.applyResult({ status: "unknown" });
+      state.post.error = "再送結果を確認できません。投稿先を確認してください";
+    }
+  } finally {
+    if (isCurrentOperation(operation)) state.post.isSending = false;
+  }
+};
+
+const checkPostResult = async () => {
+  const context = draftContext.value;
+  const revision = draft.version.value;
+  if (!context || !revision || state.post.isSending || checkingResult.value) return;
+  const operation = captureComposerOperation();
+  checkingResult.value = true;
+  state.post.error = "";
+  try {
+    applyPostResult(await postDraftRequest<"check">({ action: "check", context, revision }), operation);
+  } catch {
+    if (isCurrentOperation(operation)) state.post.error = "投稿先から結果を取得できませんでした";
+  } finally {
+    if (isCurrentOperation(operation)) checkingResult.value = false;
+  }
+};
+
+const openAccountPage = () => {
+  const { user, instance } = state;
+  if (!user || !instance) return;
+  const handle = encodeURIComponent(user.name.replace(/^@/, ""));
+  ipcSend("open-url", { url: new URL("/@" + handle, instance.url).href });
+};
+
+const toggleDrafts = async () => {
+  showDrafts.value = !showDrafts.value;
+  if (!showDrafts.value) return;
+  draftListError.value = "";
+  const operation = captureComposerOperation();
+  if (!(await flushDraft()) || !isCurrentOperation(operation)) return;
+  try {
+    const result = await postDraftRequest<"list">({ action: "list" });
+    if (isCurrentOperation(operation)) savedDrafts.value = result;
+  } catch {
+    if (isCurrentOperation(operation)) draftListError.value = "下書き一覧を読み込めませんでした";
+  }
+};
+
+const openDraft = (entry: PostDraftSummary) => {
+  emit("openDraft", {
+    ...entry.source,
+    mode: entry.context.mode === "post" ? undefined : entry.context.mode,
+    userId: entry.context.userId,
+    emojis: entry.context.userId === state.user?.id ? props.data.emojis : undefined,
+  });
+};
+
+const discardDraft = async () => {
+  if (!(await flushDraft())) return;
+  const context = draftContext.value;
+  const revision = draft.version.value;
+  if (!context || !revision) return;
+  const operation = captureComposerOperation();
+  state.post.isSending = true;
+  try {
+    await postDraftRequest<"discard">({ action: "discard", context, revision, confirmUnknown: isUnresolved.value });
+    if (!isCurrentOperation(operation)) return;
+    draft.reset();
+    confirmRecovery.value = null;
+    resetComposerState();
+    await draft.load(context);
+  } catch {
+    if (isCurrentOperation(operation)) state.post.error = "下書きを削除できませんでした";
+  } finally {
+    if (isCurrentOperation(operation)) state.post.isSending = false;
+  }
+};
+
+const draftModeLabel = { post: "新規投稿", reply: "返信", quote: "引用" } as const;
+const draftDate = new Intl.DateTimeFormat("ja-JP", {
+  month: "numeric",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
 const postToMisskey = async (operation: ComposerOperation) => {
   const targetNote = props.data.post as MisskeyNoteType | null;
   const replyId = isReplyMode.value ? (replyToId.value ?? null) : null;
-  const renoteId = isReplyMode.value ? null : targetNote ? resolveMisskeyNote(targetNote).id : null;
-  const visibility = misskeyVisibility.value;
-  const payload = {
-    method: "misskey:createNote",
-    instanceUrl: operation.instance?.url,
-    token: operation.user?.token,
-    i: operation.user?.token,
-    ...(visibility ? { visibility } : {}),
-    // visibleUserIds: [],
+  const renoteId = !isReplyMode.value && targetNote ? resolveMisskeyNote(targetNote).id : null;
+  const request = {
     text: text.value || null,
     cw: textCw.value || null,
+    ...(misskeyVisibility.value ? { visibility: misskeyVisibility.value } : {}),
     localOnly: misskeyLocalOnly.value,
     noExtractMentions: misskeyNoExtractMentions.value,
     noExtractHashtags: misskeyNoExtractHashtags.value,
@@ -1114,25 +1406,26 @@ const postToMisskey = async (operation: ComposerOperation) => {
     noExtractLinks: misskeyNoExtractLinks.value,
     ...(hasMisskeyPoll.value ? { poll: normalizeMisskeyPoll(misskeyPollDraft.value) } : {}),
     replyId,
-    renoteId: renoteId || null,
+    renoteId,
   };
-  if (!(await uploadMisskeyAttachments(operation))) return;
-  const fileIds = uploadedMisskeyFileIds.value.length ? uploadedMisskeyFileIds.value : undefined;
-  const result = await invokeComposerApi(operation, {
-    ...payload,
-    ...(fileIds ? { fileIds } : {}),
-  });
-  assertCurrentOperation(operation);
-  const res = handleApiResult(result, `${state.instance?.name ?? "Misskey"} への投稿に失敗しました`);
-  if (res?.createdNote) {
-    text.value = "";
-    textCw.value = "";
-    hasMisskeyPoll.value = false;
-    misskeyPollDraft.value = createMisskeyPollDraft();
-    misskeyPollError.value = "";
-    clearAttachments();
-    ipcSend("post:close");
+  if (submitType.value === "renote" && !draft.version.value) {
+    const result = await invokeComposerApi(operation, {
+      ...request,
+      method: "misskey:createNote",
+      instanceUrl: operation.instance?.url,
+      token: operation.user?.token,
+      i: operation.user?.token,
+    });
+    const res = handleApiResult(result, "Renoteに失敗しました");
+    if (res?.createdNote) ipcSend("post:close");
+    return;
   }
+  if (!(await uploadMisskeyAttachments(operation))) return markPreparationFailure(operation, "media");
+  await sendSavedDraft(operation, {
+    platform: "misskey",
+    ...request,
+    ...(uploadedMisskeyFileIds.value.length ? { fileIds: uploadedMisskeyFileIds.value } : {}),
+  });
 };
 
 const postToMastodon = async (operation: ComposerOperation) => {
@@ -1160,10 +1453,7 @@ const postToMastodon = async (operation: ComposerOperation) => {
     return;
   }
 
-  const payload = {
-    method: "mastodon:postStatus",
-    instanceUrl: operation.instance?.url,
-    token: operation.user?.token,
+  const request = {
     status: text.value,
     ...(replyToId.value ? { inReplyToId: replyToId.value } : {}),
     sensitive: mastodonSensitive.value,
@@ -1171,84 +1461,18 @@ const postToMastodon = async (operation: ComposerOperation) => {
     ...(mastodonVisibility.value ? { visibility: mastodonVisibility.value } : {}),
     ...(mastodonLanguage.value.trim() ? { language: mastodonLanguage.value.trim().toLowerCase() } : {}),
   };
-  if (!(await uploadMastodonAttachments(operation))) return;
-  if (!(await syncMastodonMediaDescriptions(operation))) return;
-  const mediaIds = uploadedMastodonMediaIds.value.length ? uploadedMastodonMediaIds.value : undefined;
-  const result = await invokeComposerApi(operation, { ...payload, mediaIds });
-  assertCurrentOperation(operation);
-  const res = handleApiResult(result, `${state.instance?.name ?? "Mastodon"} への投稿に失敗しました`);
-  if (res?.id) {
-    ipcSend("timeline:add-post", {
-      post: res as MastodonTootType,
-      timelineId: operation.timelineId,
-      userId: operation.userId,
-    });
-    text.value = "";
-    textCw.value = "";
-    clearAttachments();
-    ipcSend("post:close");
-  }
+  if (!(await uploadMastodonAttachments(operation))) return markPreparationFailure(operation, "media");
+  if (!(await syncMastodonMediaDescriptions(operation))) return markPreparationFailure(operation, "media");
+  await sendSavedDraft(operation, {
+    platform: "mastodon",
+    ...request,
+    ...(uploadedMastodonMediaIds.value.length ? { mediaIds: uploadedMastodonMediaIds.value } : {}),
+  });
 };
 
 const wait = (ms: number) => {
   return new Promise<void>((resolve) => {
     window.setTimeout(resolve, ms);
-  });
-};
-
-const fetchCreatedBlueskyPost = async ({ did, uri }: { did: string; uri: string }) => {
-  let lastError: unknown;
-
-  for (const delay of BLUESKY_CREATED_POST_FETCH_RETRY_DELAYS_MS) {
-    if (delay > 0) {
-      await wait(delay);
-    }
-
-    const result = await ipcInvoke("api", {
-      method: "bluesky:getPosts",
-      did,
-      uris: [uri],
-    });
-
-    if (!result.ok) {
-      lastError = result.error;
-      continue;
-    }
-
-    const posts = (result.data as { posts?: AppBskyFeedDefs.PostView[] }).posts ?? [];
-    const post = posts.find((candidate) => candidate.uri === uri) ?? posts[0];
-    if (post) return post;
-  }
-
-  console.warn("Bluesky投稿は成功しましたが、タイムライン反映用の投稿取得に失敗しました", {
-    uri,
-    lastError,
-  });
-  return undefined;
-};
-
-/**
- * Hydrate a newly created Bluesky post and send it to the main timeline.
- */
-const addCreatedBlueskyPostToTimeline = async ({
-  did,
-  uri,
-  timelineId,
-  userId,
-}: {
-  did: string;
-  uri: string;
-  timelineId?: string;
-  userId?: string;
-}) => {
-  // Publication already succeeded. Hydrate only its immutable owner, even after the composer closes.
-  const post = await fetchCreatedBlueskyPost({ did, uri });
-  if (!post) return;
-
-  ipcSend("timeline:add-post", {
-    post: toBlueskyFeedPost(post),
-    timelineId,
-    userId,
   });
 };
 
@@ -1352,33 +1576,18 @@ const postToBluesky = async (operation: ComposerOperation) => {
   const quoteRef = !isReplyMode.value && targetPost ? { uri: targetPost.uri, cid: targetPost.cid } : undefined;
   const langs = normalizeBlueskyPostLanguages(blueskyLanguages.value.split(","));
   const reply = blueskyReplyTo.value;
-  const payload = {
-    method: "bluesky:createPost",
-    did,
+  const request = {
     text: text.value,
-    replyTo: reply ? { root: { ...reply.root }, parent: { ...reply.parent } } : undefined,
-    quote: quoteRef,
+    ...(reply ? { replyTo: { root: { ...reply.root }, parent: { ...reply.parent } } } : {}),
+    ...(quoteRef ? { quote: quoteRef } : {}),
     ...(langs.length ? { langs } : {}),
   };
-  if (!(await uploadBlueskyAttachments(did, operation))) return;
-  const images = uploadedBlueskyImages.value.length ? uploadedBlueskyImages.value : undefined;
-  const result = await invokeComposerApi(operation, { ...payload, images });
-  assertCurrentOperation(operation);
-
-  const res = handleApiResult(result, `${state.instance?.name ?? "Bluesky"} への投稿に失敗しました`);
-  if (res && (res as any).uri) {
-    void addCreatedBlueskyPostToTimeline({
-      did,
-      uri: (res as { uri: string }).uri,
-      timelineId: operation.timelineId,
-      userId: operation.userId,
-    }).catch(() => {
-      console.warn("Bluesky投稿の反映用データを取得できませんでした");
-    });
-    text.value = "";
-    clearAttachments();
-    ipcSend("post:close");
-  }
+  if (!(await uploadBlueskyAttachments(did, operation))) return markPreparationFailure(operation, "media");
+  await sendSavedDraft(operation, {
+    platform: "bluesky",
+    ...request,
+    ...(uploadedBlueskyImages.value.length ? { images: uploadedBlueskyImages.value } : {}),
+  });
 };
 
 const validateMastodonLanguage = (): boolean => {
@@ -1401,6 +1610,7 @@ const validateBlueskyLanguages = (): boolean => {
 
 const submit = async () => {
   if (!canSubmit.value) return;
+  if (draftStatus.value === "unposted") return retryUnresolvedPost();
   if (state.instance?.type === "mastodon" && !isBoostMode.value && !validateMastodonLanguage()) {
     showMastodonOptions.value = true;
     await nextTick();
@@ -1425,6 +1635,10 @@ const submit = async () => {
   state.post.isSending = true;
   const operation = captureComposerOperation();
   try {
+    const direct = submitType.value === "boost" || submitType.value === "repost";
+    const pureRenote = submitType.value === "renote" && !draft.version.value;
+    if (!direct && !(await draft.flush(!pureRenote))) return;
+    assertCurrentOperation(operation);
     switch (state.instance?.type) {
       case "misskey":
         await postToMisskey(operation);
@@ -1479,7 +1693,7 @@ const toggleMisskeyOptions = () => {
   showMisskeyOptions.value = !showMisskeyOptions.value;
 };
 const onSelectEmoji = async (emoji: MisskeyEntities.EmojiSimple) => {
-  if (state.post.isSending) return;
+  if (isFormLocked.value) return;
   await insertEmojiAtCursor(emoji.name);
 };
 
@@ -1501,6 +1715,7 @@ const focusPostTextInput = async () => {
 
 onBeforeUnmount(() => {
   disposed = true;
+  draft.reset();
   composerGeneration += 1;
   postContextRequestId += 1;
   clearAttachments();
@@ -1511,6 +1726,12 @@ onBeforeUnmount(() => {
  */
 const preparePostPayload = async () => {
   const generation = ++composerGeneration;
+  draft.reset();
+  showDrafts.value = false;
+  savedDrafts.value = [];
+  draftListError.value = "";
+  confirmRecovery.value = null;
+  checkingResult.value = false;
   resetComposerState();
   pendingAttachmentReads.value = 0;
   state.user = undefined;
@@ -1518,6 +1739,8 @@ const preparePostPayload = async () => {
   state.timeline = undefined;
   await loadPostContext();
   if (disposed || generation !== composerGeneration) return;
+  await draft.load(draftContext.value);
+  if (disposed || generation !== composerGeneration || isFormLocked.value) return;
   await focusPostTextInput();
 };
 
@@ -1533,6 +1756,8 @@ watch(
   { flush: "sync" },
 );
 
+defineExpose({ flushDraft, isBusy: () => state.post.isSending || checkingResult.value });
+
 usePostSubmitShortcut({
   target: document,
   canSubmit: () => canSubmit.value,
@@ -1545,10 +1770,25 @@ usePostSubmitShortcut({
     <div class="header">
       <ElAvatar :size="32" :src="state.user?.avatarUrl" class="dote-avatar" />
       <span class="username">{{ state.user?.name }}@{{ state.instance?.url.replace("https://", "") }}</span>
-      <DoteButton class="post-action size-small" @click="submit" :disabled="!canSubmit" :loading="state.post.isSending">
-        <span>{{ submitTextMap[submitType] }}</span>
-        <Icon slot="icon" icon="mingcute:send-line" class="nn-icon size-xsmall" />
+      <DoteButton
+        class="post-action size-small"
+        type="button"
+        :class="{ 'is-sending': state.post.isSending }"
+        :disabled="!canSubmit"
+        :loading="state.post.isSending"
+        :loading-text="loadingText"
+        @click="submit"
+      >
+        <span>{{ submitLabel }}</span>
+        <Icon
+          :icon="
+            draftStatus === 'failed' || draftStatus === 'unposted' ? 'mingcute:refresh-2-line' : 'mingcute:send-line'
+          "
+          class="nn-icon size-xsmall"
+          aria-hidden="true"
+        />
       </DoteButton>
+      <span class="submit-announcement" role="status">{{ state.post.isSending ? loadingText : "" }}</span>
     </div>
     <div class="post-layout">
       <div class="post-field-container">
@@ -1559,11 +1799,11 @@ usePostSubmitShortcut({
           aria-label="投稿本文"
           v-model="text"
           ref="textInputRef"
-          :disabled="isBoostMode || state.post.isSending"
+          :disabled="isBoostMode || isFormLocked"
         />
         <label class="mastodon-visibility" v-if="!isBoostMode && state.instance?.type === 'mastodon'">
           <span>公開範囲</span>
-          <select class="nn-select" v-model="mastodonVisibility" name="visibility" :disabled="state.post.isSending">
+          <select class="nn-select" v-model="mastodonVisibility" name="visibility" :disabled="isFormLocked">
             <option value="">サーバー設定に従う</option>
             <option value="public">公開</option>
             <option value="unlisted">未収載</option>
@@ -1575,7 +1815,7 @@ usePostSubmitShortcut({
           <button
             v-if="canUseEmojiPicker"
             class="nn-button size-small tool-button"
-            :disabled="state.post.isSending"
+            :disabled="isFormLocked"
             @click="toggleEmojiPicker"
           >
             <Icon icon="mingcute:emoji-line" class="nn-icon size-xsmall" />
@@ -1585,7 +1825,7 @@ usePostSubmitShortcut({
             v-if="canUseMisskeyOptions"
             class="nn-button size-small tool-button"
             :class="{ active: showMisskeyOptions }"
-            :disabled="state.post.isSending"
+            :disabled="isFormLocked"
             @click="toggleMisskeyOptions"
           >
             <Icon icon="mingcute:settings-4-line" class="nn-icon size-xsmall" />
@@ -1595,7 +1835,7 @@ usePostSubmitShortcut({
             v-if="state.instance?.type === 'mastodon'"
             class="nn-button size-small tool-button"
             :class="{ active: showMastodonOptions }"
-            :disabled="state.post.isSending"
+            :disabled="isFormLocked"
             :aria-expanded="showMastodonOptions"
             aria-controls="mastodon-post-options"
             @click="showMastodonOptions = !showMastodonOptions"
@@ -1606,7 +1846,7 @@ usePostSubmitShortcut({
           <button
             v-if="canUseAttachments"
             class="nn-button size-small tool-button"
-            :disabled="state.post.isSending"
+            :disabled="isFormLocked"
             @click="openFilePicker"
           >
             <Icon icon="mingcute:attachment-line" class="nn-icon size-xsmall" />
@@ -1617,12 +1857,23 @@ usePostSubmitShortcut({
             class="nn-button size-small tool-button"
             type="button"
             :aria-expanded="hasMisskeyPoll"
-            :disabled="state.post.isSending"
+            :disabled="isFormLocked"
             @click="hasMisskeyPoll = !hasMisskeyPoll"
           >
             <Icon icon="mingcute:chart-horizontal-line" class="nn-icon size-xsmall" /><span>{{
               hasMisskeyPoll ? "投票を外す" : "投票"
             }}</span>
+          </button>
+          <button
+            class="nn-button size-small tool-button draft-toggle"
+            type="button"
+            :aria-expanded="showDrafts"
+            aria-controls="saved-post-drafts"
+            :disabled="state.post.isSending || checkingResult"
+            @click="toggleDrafts"
+          >
+            <Icon icon="mingcute:document-line" class="nn-icon size-xsmall" aria-hidden="true" />
+            <span>下書き</span>
           </button>
           <input
             class="file-input"
@@ -1630,22 +1881,132 @@ usePostSubmitShortcut({
             multiple
             ref="fileInputRef"
             :accept="attachmentAccept"
-            :disabled="state.post.isSending"
+            :disabled="isFormLocked"
             @change="onSelectFiles"
           />
+        </div>
+        <div
+          class="draft-restored"
+          v-if="draftRestored && draftStatus === 'editing' && !state.post.isSending"
+          role="status"
+        >
+          <Icon icon="mingcute:check-circle-line" class="nn-icon size-xsmall" aria-hidden="true" />
+          <span>下書きを復元しました</span>
+        </div>
+        <div class="draft-list" v-if="showDrafts" id="saved-post-drafts" aria-label="下書き一覧">
+          <p v-if="draftListError" role="alert">{{ draftListError }}</p>
+          <p v-else-if="!savedDrafts.length">保存済みの下書きはありません</p>
+          <ul v-else>
+            <li v-for="entry in savedDrafts" :key="postDraftContextKey(entry.context)">
+              <button class="draft-entry" type="button" :disabled="state.post.isSending" @click="openDraft(entry)">
+                <strong>{{ entry.excerpt || draftModeLabel[entry.context.mode] }}</strong>
+                <span>
+                  {{ state.accounts.find((account) => account.id === entry.context.userId)?.label }}
+                  · {{ draftModeLabel[entry.context.mode] }} · {{ draftDate.format(entry.updatedAt) }}
+                  {{
+                    isPostResultUnresolved(entry.status)
+                      ? " · 結果未確認"
+                      : entry.status === "failed"
+                        ? " · 投稿失敗"
+                        : ""
+                  }}
+                </span>
+              </button>
+            </li>
+          </ul>
+          <button
+            v-if="draft.version.value && !isUnresolved"
+            class="nn-button size-small tool-button"
+            type="button"
+            :disabled="state.post.isSending"
+            @click="confirmRecovery = 'discard'"
+          >
+            この下書きを削除
+          </button>
+        </div>
+        <DoteAlert class="post-feedback" v-if="draftStorageError" type="warning">
+          <div role="alert">{{ draftStorageError }}</div>
+          <button
+            class="nn-button size-small tool-button"
+            type="button"
+            @click="draftReady ? flushDraft() : draft.load(draftContext)"
+          >
+            {{ draftReady ? "保存を再試行" : "読み込みを再試行" }}
+          </button>
+        </DoteAlert>
+        <DoteAlert class="post-feedback" v-if="draftStatus === 'failed' && !state.post.isSending" type="error">
+          <div role="alert">
+            <strong>投稿できませんでした</strong>
+            <div>
+              {{
+                state.post.error || (draft.failure.value ? failureMessage[draft.failure.value] : "下書きを保持しました")
+              }}
+            </div>
+          </div>
+        </DoteAlert>
+        <DoteAlert v-if="isUnresolved && !state.post.isSending" class="post-feedback" type="warning">
+          <div class="recovery-panel">
+            <strong role="status">{{ unknownStatusLabel }}</strong>
+            <div v-if="state.post.error" role="alert">{{ state.post.error }}</div>
+            <div class="recovery-actions">
+              <button
+                v-if="state.instance?.type === 'bluesky'"
+                class="nn-button size-small tool-button"
+                type="button"
+                :disabled="checkingResult"
+                @click="checkPostResult"
+              >
+                結果を確認
+              </button>
+              <template v-else>
+                <button class="nn-button size-small tool-button" type="button" @click="openAccountPage">
+                  投稿先で確認
+                </button>
+                <button class="nn-button size-small tool-button" type="button" @click="confirmRecovery = 'retry'">
+                  未投稿を確認して再送
+                </button>
+              </template>
+              <button
+                class="nn-button size-small tool-button"
+                type="button"
+                :disabled="checkingResult"
+                @click="confirmRecovery = 'discard'"
+              >
+                下書きを削除
+              </button>
+            </div>
+          </div>
+        </DoteAlert>
+        <div class="recovery-panel draft-confirmation" v-if="confirmRecovery && !state.post.isSending">
+          <strong>{{
+            confirmRecovery === "retry" ? "投稿先で未投稿を確認しましたか？" : "下書きを削除しますか？"
+          }}</strong>
+          <div class="recovery-actions">
+            <button class="nn-button size-small tool-button" type="button" @click="confirmRecovery = null">
+              キャンセル
+            </button>
+            <button
+              class="nn-button size-small tool-button"
+              type="button"
+              :disabled="checkingResult"
+              @click="confirmRecovery === 'retry' ? retryUnresolvedPost() : discardDraft()"
+            >
+              {{ confirmRecovery === "retry" ? "確認済み・再送" : "削除" }}
+            </button>
+          </div>
         </div>
         <MisskeyPollEditor
           v-if="!isBoostMode && canUseMisskeyOptions && hasMisskeyPoll"
           ref="misskeyPollEditorRef"
           v-model="misskeyPollDraft"
-          :disabled="state.post.isSending"
+          :disabled="isFormLocked"
           :error="misskeyPollError"
           @edit="misskeyPollError = ''"
         />
         <div
           class="emoji-picker-panel"
           v-if="!isBoostMode && canUseEmojiPicker && showEmojiPicker"
-          :inert="state.post.isSending"
+          :inert="isFormLocked"
         >
           <EmojiPicker ref="emojiPickerRef" :emojis="props.data.emojis || []" @select="onSelectEmoji" />
         </div>
@@ -1661,7 +2022,7 @@ usePostSubmitShortcut({
             placeholder="ja, en-US"
             autocapitalize="none"
             :spellcheck="false"
-            :disabled="state.post.isSending"
+            :disabled="isFormLocked"
             :aria-invalid="Boolean(blueskyLanguageError)"
             aria-describedby="bluesky-language-hint bluesky-language-error"
             @input="blueskyLanguageError = ''"
@@ -1675,7 +2036,7 @@ usePostSubmitShortcut({
         <div class="misskey-options" v-if="!isBoostMode && canUseMisskeyOptions && showMisskeyOptions">
           <div class="misskey-options-row">
             <label class="nn-label">公開範囲</label>
-            <select class="nn-select" v-model="misskeyVisibility" :disabled="state.post.isSending">
+            <select class="nn-select" v-model="misskeyVisibility" :disabled="isFormLocked">
               <option :value="null">default</option>
               <option value="public">public</option>
               <option value="home">home</option>
@@ -1689,28 +2050,28 @@ usePostSubmitShortcut({
               type="text"
               v-model="textCw"
               placeholder="内容に注意が必要な場合"
-              :disabled="state.post.isSending"
+              :disabled="isFormLocked"
             />
           </div>
           <div class="misskey-options-group">
             <label class="nn-checkbox">
-              <input type="checkbox" v-model="misskeyLocalOnly" :disabled="state.post.isSending" />
+              <input type="checkbox" v-model="misskeyLocalOnly" :disabled="isFormLocked" />
               <span>ローカルのみに投稿</span>
             </label>
             <label class="nn-checkbox">
-              <input type="checkbox" v-model="misskeyNoExtractMentions" :disabled="state.post.isSending" />
+              <input type="checkbox" v-model="misskeyNoExtractMentions" :disabled="isFormLocked" />
               <span>メンションの自動抽出を無効化</span>
             </label>
             <label class="nn-checkbox">
-              <input type="checkbox" v-model="misskeyNoExtractHashtags" :disabled="state.post.isSending" />
+              <input type="checkbox" v-model="misskeyNoExtractHashtags" :disabled="isFormLocked" />
               <span>ハッシュタグの自動抽出を無効化</span>
             </label>
             <label class="nn-checkbox">
-              <input type="checkbox" v-model="misskeyNoExtractEmojis" :disabled="state.post.isSending" />
+              <input type="checkbox" v-model="misskeyNoExtractEmojis" :disabled="isFormLocked" />
               <span>絵文字の自動抽出を無効化</span>
             </label>
             <label class="nn-checkbox">
-              <input type="checkbox" v-model="misskeyNoExtractLinks" :disabled="state.post.isSending" />
+              <input type="checkbox" v-model="misskeyNoExtractLinks" :disabled="isFormLocked" />
               <span>リンクの自動抽出を無効化</span>
             </label>
           </div>
@@ -1719,7 +2080,7 @@ usePostSubmitShortcut({
           class="mastodon-options"
           id="mastodon-post-options"
           v-if="!isBoostMode && state.instance?.type === 'mastodon' && showMastodonOptions"
-          :disabled="state.post.isSending"
+          :disabled="isFormLocked"
         >
           <legend class="nn-label">Mastodon 投稿設定</legend>
           <label class="option-field">
@@ -1786,24 +2147,27 @@ usePostSubmitShortcut({
                   :aria-label="`${item.name} の画像の説明（Alt）`"
                   v-model="item.altText"
                   placeholder="画像の説明"
-                  :disabled="state.post.isSending || item.status === 'uploading'"
+                  :disabled="isFormLocked || item.status === 'uploading'"
                 />
               </label>
               <div class="attachment-error" v-if="item.error">{{ item.error }}</div>
             </div>
             <div class="attachment-actions">
               <button
-                v-if="state.instance?.type === 'mastodon' && item.status === 'failed'"
+                v-if="
+                  state.instance?.type === 'mastodon' && item.status === 'failed' && item.fileDataBase64 !== undefined
+                "
                 class="nn-button size-small tool-button retry"
                 @click="retryAttachment(item.id)"
-                :disabled="state.post.isSending"
+                :disabled="isFormLocked"
               >
                 <Icon icon="mingcute:refresh-2-line" class="nn-icon size-xsmall" />
                 <span>再試行</span>
               </button>
               <button
                 class="nn-button size-small tool-button remove"
-                :disabled="state.post.isSending || item.status === 'uploading'"
+                :disabled="isFormLocked || item.status === 'uploading'"
+                :aria-label="item.name + ' を削除'"
                 @click="removeAttachment(item.id)"
               >
                 <Icon icon="mingcute:close-line" class="nn-icon size-xsmall" />
@@ -1811,7 +2175,7 @@ usePostSubmitShortcut({
             </div>
           </div>
         </div>
-        <DoteAlert class="mt-4" type="error" v-if="state.post.error">
+        <DoteAlert class="post-feedback" type="error" v-if="state.post.error && draftStatus === 'editing'" role="alert">
           {{ state.post.error }}
         </DoteAlert>
       </div>
@@ -1898,12 +2262,20 @@ usePostSubmitShortcut({
     border-radius: 50%;
   }
   .username {
+    min-width: 0;
+    overflow: hidden;
     color: var(--color-text-body);
     font-size: 0.8rem;
+    white-space: nowrap;
+    text-overflow: ellipsis;
   }
   .post-action {
-    width: 120px;
+    flex: 0 0 auto;
+    min-width: 120px;
     margin: 0 0 0 auto;
+    &.is-sending {
+      color: var(--color-text-body);
+    }
     &:not(:disabled) {
       background-image: linear-gradient(90deg, #86b300, #4ab300, #4ab300);
       &:hover {
@@ -1911,6 +2283,83 @@ usePostSubmitShortcut({
       }
     }
   }
+}
+.submit-announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.post-feedback {
+  margin-top: 8px;
+
+  &.error {
+    background: color-mix(in srgb, var(--dote-color-error) 20%, var(--dote-background-color));
+    border-color: color-mix(in srgb, var(--dote-color-error) 55%, var(--dote-border-color));
+  }
+
+  &.warning {
+    background: color-mix(in srgb, var(--dote-color-warning) 16%, var(--dote-background-color));
+    border-color: color-mix(in srgb, var(--dote-color-warning) 45%, var(--dote-border-color));
+  }
+}
+
+.draft-toggle {
+  margin-inline-start: auto;
+}
+.draft-restored,
+.draft-list,
+.draft-confirmation {
+  margin-top: 8px;
+  padding: 8px;
+  color: var(--color-text-body);
+  font-size: 0.75rem;
+  background: var(--dote-color-white-t1);
+  border: 1px solid var(--dote-border-color);
+  border-radius: 6px;
+}
+.draft-restored,
+.recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.draft-list ul {
+  max-height: 160px;
+  margin: 0 0 6px;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.draft-entry {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  padding: 6px;
+  color: inherit;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  cursor: pointer;
+
+  &:hover,
+  &:focus-visible {
+    background: var(--dote-color-white-t2);
+  }
+
+  strong,
+  span {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+}
+.recovery-panel {
+  display: grid;
+  gap: 6px;
 }
 .post-layout {
   display: grid;

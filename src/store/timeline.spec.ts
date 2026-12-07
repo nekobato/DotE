@@ -453,3 +453,51 @@ it("does not start another automatic request after the page is disposed", async 
   expect(invoke.mock.calls.filter(([event]) => event === "api")).toHaveLength(1);
   expect(store.currentNotificationUnreadCount).toBe(1);
 });
+
+describe("newly published posts", () => {
+  const note = (id: string, minute: string, text = id) =>
+    ({ id, createdAt: "2026-12-07T00:" + minute + ":00Z", text }) as import("@shared/types/misskey").MisskeyNote;
+
+  it("keeps the diff cursor on server posts and adopts the fetched item and order", () => {
+    const { timeline, store } = setup("misskey");
+    timeline.channel = "misskey:homeTimeline";
+    timeline.posts = [note("old", "01")];
+    const post = note("mine", "03");
+    store.insertPublishedPost({
+      context: { userId: "a", instanceId: "a", mode: "post" },
+      platform: "misskey",
+      id: post.id,
+      post,
+    });
+    expect(timeline.posts.map(({ id }) => id)).toEqual(["mine", "old"]);
+    expect(store.newestServerPostId()).toBe("old");
+    store.mergeFetchedPosts([note("newer", "04"), note("mine", "03", "server"), note("in-between", "02")]);
+    expect(timeline.posts.map(({ id }) => id)).toEqual(["newer", "mine", "in-between", "old"]);
+    expect(timeline.posts[1]).toMatchObject({ text: "server" });
+    expect(store.newestServerPostId()).toBe("newer");
+  });
+
+  it("deduplicates a queued local post while readmore is active and rejects insertions to another account or notifications", () => {
+    const { timeline, store } = setup("misskey");
+    timeline.posts = [note("old", "01")];
+    timeline.readmoreLocked = true;
+    const post = note("mine", "03");
+    const receipt = {
+      context: { userId: "a", instanceId: "a", mode: "post" },
+      platform: "misskey",
+      id: post.id,
+      post,
+    } as const;
+    store.insertPublishedPost(receipt);
+    timeline.channel = "misskey:homeTimeline";
+    store.insertPublishedPost({ ...receipt, context: { ...receipt.context, userId: "foreign" } });
+    expect(timeline.pendingNewPosts).toEqual([]);
+    store.insertPublishedPost(receipt);
+    expect(timeline.pendingNewPosts).toEqual([post]);
+    store.mergeFetchedPosts([note("mine", "03", "server"), note("new", "02")]);
+    expect(timeline.posts.map(({ id }) => id)).toEqual(["old"]);
+    expect(timeline.pendingNewPosts.map(({ id }) => id)).toEqual(["mine", "new"]);
+    store.applyPendingNewPosts();
+    expect(timeline.posts.map(({ id }) => id)).toEqual(["mine", "new", "old"]);
+  });
+});

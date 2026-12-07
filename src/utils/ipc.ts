@@ -1,4 +1,5 @@
 import type { Instance, Timeline, User, Settings } from "@shared/types/store";
+import type { PostDraftCommand, PostDraftCommandResult } from "@shared/types/postDraft";
 import type { ApiInvokeResult } from "@shared/types/ipc";
 import type { AutoUpdateState } from "@shared/types/update";
 import { summarizeDiagnosticError } from "@shared/diagnostics";
@@ -23,6 +24,10 @@ interface IpcEventMaps {
   pipe: {
     args: any;
     result: any;
+  };
+  "post:draft": {
+    args: PostDraftCommand;
+    result: PostDraftCommandResult;
   };
   "db:get-users": {
     args: void;

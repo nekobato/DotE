@@ -661,7 +661,7 @@ export const useMisskeyStore = defineStore("misskey", () => {
           listId: timeline.current.options?.listId, // option
           query: timeline.current.options?.query, // option
           tag: timeline.current.options?.tag, // option
-          sinceId: store.timelines[timeline.currentIndex]?.posts[0]?.id,
+          sinceId: timeline.newestServerPostId(),
           limit: 40,
         });
         if (!request.isCurrent()) return;
@@ -670,16 +670,7 @@ export const useMisskeyStore = defineStore("misskey", () => {
           `${timeline.currentInstance?.name}の追加タイムラインを取得できませんでした`,
         );
         if (!Array.isArray(data) || data.length === 0) return;
-        const filteredPosts = data.filter(
-          (post: DotEPost) => !store.timelines[timeline.currentIndex]?.posts?.some((p: DotEPost) => p.id === post.id),
-        );
-
-        if (timeline.isReadmoreLocked) {
-          timeline.queuePendingPosts(filteredPosts);
-          return;
-        }
-
-        timeline.setPosts([...filteredPosts, ...store.timelines[timeline.currentIndex]?.posts]);
+        timeline.mergeFetchedPosts(data);
       } catch (e) {
         if (!request.isCurrent()) return;
         store.$state.errors.push({

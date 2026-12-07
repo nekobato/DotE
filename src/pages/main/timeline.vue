@@ -32,6 +32,7 @@ import { useStore } from "@/store";
 import { useTimelineStore } from "@/store/timeline";
 import { useBlueskyStore } from "@/store/bluesky";
 import { useMastodonStore } from "@/store/mastodon";
+import { usePublishedPostStore } from "@/store/publishedPost";
 import { useMisskeyStore } from "@/store/misskey";
 
 // 型定義
@@ -64,6 +65,13 @@ const timelineStore = useTimelineStore();
 const mastodonStore = useMastodonStore();
 const misskeyStore = useMisskeyStore();
 const blueskyStore = useBlueskyStore();
+const publishedPostStore = usePublishedPostStore();
+const publishedNotice = computed(() => publishedPostStore.current);
+
+const openPublishedPost = () => {
+  const url = publishedNotice.value?.post.url;
+  if (url) ipcSend("open-url", { url });
+};
 
 const blueskyReconnectUser = computed(() => {
   const user = timelineStore.currentUser;
@@ -625,6 +633,37 @@ onBeforeUnmount(() => {
       @open-discovery="openView"
       @select-timeline="closeViews()"
     />
+    <div class="publication-notice" v-if="publishedNotice && !isHazeMode && !isThread">
+      <span class="publication-icon" aria-hidden="true">✓</span>
+      <div class="publication-status" role="status">
+        {{ publishedNotice.reflecting ? "投稿済み・反映待ち" : "投稿しました" }}
+      </div>
+      <button
+        v-if="publishedNotice.reflecting"
+        class="nn-button size-small publication-action"
+        type="button"
+        :disabled="publishedNotice.checking"
+        @click="publishedPostStore.refresh"
+      >
+        {{ publishedNotice.checking ? "確認中…" : "更新" }}
+      </button>
+      <button
+        v-if="publishedNotice.post.url"
+        class="nn-button size-small publication-action"
+        type="button"
+        @click="openPublishedPost"
+      >
+        投稿を表示
+      </button>
+      <button
+        class="nn-button size-small publication-action publication-dismiss"
+        type="button"
+        aria-label="投稿結果を閉じる"
+        @click="publishedPostStore.dismiss(publishedNotice.post.context.userId)"
+      >
+        <span aria-hidden="true">×</span>
+      </button>
+    </div>
     <div class="dote-timeline-container" v-if="(store.errors.length || blueskyReconnectUser) && !isThread">
       <div class="dote-post-list">
         <ErrorPost
@@ -887,6 +926,43 @@ body::-webkit-scrollbar {
   &.haze {
     pointer-events: none;
   }
+}
+.publication-notice {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin: 4px 8px 2px;
+  padding: 6px 8px;
+  color: var(--color-text-body);
+  font-size: var(--font-size-12);
+  background: color-mix(in srgb, var(--dote-color-success) 12%, var(--dote-background-color));
+  border: 1px solid color-mix(in srgb, var(--dote-color-success) 30%, var(--dote-border-color));
+  border-radius: 6px;
+}
+.publication-icon {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  color: var(--dote-background-color);
+  font-weight: bold;
+  background: var(--dote-color-success);
+  border-radius: 50%;
+}
+.publication-status {
+  flex: 1;
+}
+.publication-action {
+  color: inherit;
+  background: var(--dote-color-white-t1);
+  border-radius: 4px;
+}
+.publication-dismiss {
+  width: 24px;
+  min-width: 24px;
+  padding: 0;
 }
 .timeline-container {
   position: relative;

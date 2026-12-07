@@ -11,3 +11,7 @@ export type BlueskyPostPage = {
   feed: AppBskyFeedDefs.FeedViewPost[];
   cursor?: string;
 };
+
+export type BlueskyPostRef = { uri: string; cid: string };
+
+export type BlueskyReplyRef = { root: BlueskyPostRef; parent: BlueskyPostRef };

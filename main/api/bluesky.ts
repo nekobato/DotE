@@ -5,6 +5,7 @@ import {
   AppBskyRichtextFacet,
   AtUri,
   BlobRef,
+  ComAtprotoRepoGetRecord,
   RichText,
   XRPCError,
 } from "@atproto/api";
@@ -422,56 +423,71 @@ const buildPostEmbed = ({
   return imageEmbed ?? recordEmbed;
 };
 
-export const blueskyCreatePost = async ({
-  did,
-  text,
-  replyTo,
-  quote,
-  images,
-  langs,
-}: {
-  did: string;
+type BlueskyPostInput = {
   text: string;
   replyTo?: BlueskyReplyRef;
   quote?: BlueskyPostRef;
   images?: BlueskyUploadedImage[];
   langs?: string[];
-}) => {
-  const languages = normalizeBlueskyPostLanguages(langs);
-  return withAgent(did, async (agent) => {
-    const richText = new RichText({ text });
-    await richText.detectFacets(agent);
-    // Unresolved handles remain plain text; an empty DID is not a valid mention.
-    const facets = richText.facets
-      ?.map((facet) => ({
-        ...facet,
-        features: facet.features.filter((feature) => !AppBskyRichtextFacet.isMention(feature) || Boolean(feature.did)),
-      }))
-      .filter((facet) => facet.features.length);
-    const record: AppBskyFeedPost.Record = {
-      $type: "app.bsky.feed.post",
-      text: richText.text,
-      createdAt: new Date().toISOString(),
-      ...(facets?.length ? { facets } : {}),
-      ...(languages.length ? { langs: languages } : {}),
-    };
-
-    if (replyTo) {
-      record.reply = {
-        root: { uri: replyTo.root.uri, cid: replyTo.root.cid },
-        parent: { uri: replyTo.parent.uri, cid: replyTo.parent.cid },
-      };
-    }
-
-    const embed = buildPostEmbed({ quote, images });
-    if (embed) {
-      record.embed = embed;
-    }
-
-    const res = await agent.post(record);
-    return res;
-  });
 };
+
+const buildBlueskyPostRecord = async (
+  agent: Agent,
+  { text, replyTo, quote, images, langs }: BlueskyPostInput,
+): Promise<AppBskyFeedPost.Record> => {
+  const richText = new RichText({ text });
+  await richText.detectFacets(agent);
+  // Unresolved handles remain plain text; an empty DID is not a valid mention.
+  const facets = richText.facets
+    ?.map((facet) => ({
+      ...facet,
+      features: facet.features.filter((feature) => !AppBskyRichtextFacet.isMention(feature) || Boolean(feature.did)),
+    }))
+    .filter((facet) => facet.features.length);
+  const embed = buildPostEmbed({ quote, images });
+  return {
+    $type: "app.bsky.feed.post",
+    text: richText.text,
+    createdAt: new Date().toISOString(),
+    ...(facets?.length ? { facets } : {}),
+    ...(langs?.length ? { langs } : {}),
+    ...(replyTo ? { reply: { root: { ...replyTo.root }, parent: { ...replyTo.parent } } } : {}),
+    ...(embed ? { embed } : {}),
+  };
+};
+
+export const blueskyCreatePost = async ({ did, ...input }: BlueskyPostInput & { did: string }) => {
+  const langs = normalizeBlueskyPostLanguages(input.langs);
+  return withAgent(did, async (agent) => agent.post(await buildBlueskyPostRecord(agent, { ...input, langs })));
+};
+
+export const prepareBlueskyPost = async (did: string, input: BlueskyPostInput) => {
+  const langs = normalizeBlueskyPostLanguages(input.langs);
+  return withAgent(did, (agent) => buildBlueskyPostRecord(agent, { ...input, langs }));
+};
+
+export const publishBlueskyPost = (did: string, rkey: string, record: AppBskyFeedPost.Record) =>
+  withAgent(did, async (agent) => {
+    const result = await agent.com.atproto.repo.createRecord(
+      { repo: did, collection: "app.bsky.feed.post", rkey, record },
+      { signal: AbortSignal.timeout(30_000) },
+    );
+    return result.data;
+  });
+
+export const readPublishedBlueskyRecord = (did: string, rkey: string) =>
+  withAgent(did, async (agent) => {
+    try {
+      const result = await agent.com.atproto.repo.getRecord(
+        { repo: did, collection: "app.bsky.feed.post", rkey },
+        { signal: AbortSignal.timeout(10_000) },
+      );
+      return result.data;
+    } catch (error) {
+      if (error instanceof ComAtprotoRepoGetRecord.RecordNotFoundError) return null;
+      throw error;
+    }
+  });
 
 /**
  * Create a native Bluesky repost record for the authenticated account.

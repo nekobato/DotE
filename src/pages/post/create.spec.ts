@@ -110,9 +110,11 @@ const renderer = createRenderer<HostNode, HostNode>({
   nextSibling: (node) => node.parent?.children[node.parent.children.indexOf(node) + 1] ?? null,
 });
 
-const account = { id: "user", name: "QA", instanceId: 1, token: "test" };
+const account = { id: "user", name: "QA", instanceId: "1", token: "test" };
 const timeline = { id: "timeline", userId: "user", available: true };
 const failure = { ok: false, error: { type: "network", message: "offline" } };
+const failedPost = { status: "failed", failure: "validation" };
+const succeededPost = (id = "post") => ({ status: "succeeded", id });
 let app: App;
 let mounted = false;
 const flush = async () => {
@@ -153,7 +155,13 @@ beforeEach(() => {
     if (event === "db:get-users") return [account];
     if (event === "db:get-timeline-all") return [timeline];
     if (event === "db:get-instance-all")
-      return [{ id: 1, type: "mastodon", name: "Mastodon", url: "https://mastodon.example" }];
+      return [{ id: "1", type: "mastodon", name: "Mastodon", url: "https://mastodon.example" }];
+    if (event === "post:draft") {
+      if (payload.action === "load") return null;
+      if (payload.action === "save") return { revision: "stored-revision" };
+      if (payload.action === "publish") return succeededPost();
+      if (payload.action === "fail") return { status: "failed", failure: payload.failure };
+    }
     if (event === "settings:all") return { font: {} };
     if (event === "api" && payload.method === "mastodon:uploadMedia")
       return { ok: true, data: { id: "media", url: "https://mastodon.example/image.png" } };
@@ -202,24 +210,26 @@ const apiCalls = (method: string) =>
     .filter(([event, payload]) => event === "api" && payload.method === method)
     .map(([, payload]) => payload);
 
+const publicationCalls = (platform?: string) =>
+  ipcInvoke.mock.calls
+    .filter(
+      ([event, payload]) =>
+        event === "post:draft" && payload.action === "publish" && (!platform || payload.request.platform === platform),
+    )
+    .map(([, payload]) => payload);
+
 const providerMethods = {
   misskey: {
     upload: "misskey:uploadFile",
-    post: "misskey:createNote",
     uploaded: { id: "file" },
-    posted: { createdNote: { id: "note" } },
   },
   mastodon: {
     upload: "mastodon:uploadMedia",
-    post: "mastodon:postStatus",
     uploaded: { id: "media", url: "https://example.test/media" },
-    posted: { id: "post" },
   },
   bluesky: {
     upload: "bluesky:uploadImage",
-    post: "bluesky:createPost",
     uploaded: { blob: { ref: "blob", mimeType: "image/png", size: 5 } },
-    posted: { uri: "at://did:plc:user/app.bsky.feed.post/new", cid: "cid" },
   },
 };
 const deferred = () => {
@@ -236,32 +246,16 @@ function configureProvider(type: keyof typeof providerMethods) {
       return ["user", "other"].map((id, index) => ({
         ...account,
         id,
-        instanceId: index + 1,
+        instanceId: String(index + 1),
         token: id,
         blueskySession: { did: `did:plc:${id}` },
       }));
     if (event === "db:get-timeline-all")
       return [timeline, { ...timeline, id: "other-timeline", userId: "other", available: false }];
     if (event === "db:get-instance-all")
-      return [1, 2].map((id) => ({ id, type, name: type, url: `https://${id}.example.test` }));
+      return ["1", "2"].map((id) => ({ id, type, name: type, url: `https://${id}.example.test` }));
     if (event === "api" && payload.method === providerMethods[type].upload)
       return { ok: true, data: providerMethods[type].uploaded };
-    if (event === "api" && payload.method === providerMethods[type].post)
-      return { ok: true, data: providerMethods[type].posted };
-    if (event === "api" && payload.method === "bluesky:getPosts")
-      return {
-        ok: true,
-        data: {
-          posts: [
-            {
-              uri: providerMethods.bluesky.posted.uri,
-              cid: "cid",
-              author: { did: "did:plc:user", handle: "user.test" },
-              record: { text: "original" },
-            },
-          ],
-        },
-      };
     return original(event, payload);
   });
 }
@@ -272,42 +266,21 @@ async function attach(composer: Awaited<ReturnType<typeof mount>>) {
 }
 
 describe("composer operation isolation", () => {
-  it("reflects an already published Bluesky post after the normal post shell closes the composer", async () => {
+  it("hands publication to the main process and closes after a confirmed Bluesky result", async () => {
     configureProvider("bluesky");
-    const hydration = deferred(),
-      original = ipcInvoke.getMockImplementation()!;
-    ipcInvoke.mockImplementation((event, payload) =>
-      event === "api" && payload.method === "bluesky:getPosts" ? hydration.promise : original(event, payload),
-    );
     const composer = await mount();
     composer.body().props["onUpdate:modelValue"]("approved post");
-    await nextTick();
     await composer.send();
+    expect(publicationCalls("bluesky")).toEqual([
+      expect.objectContaining({
+        context: { instanceId: "1", userId: "user", mode: "post" },
+        request: { platform: "bluesky", text: "approved post" },
+      }),
+    ]);
     expect(ipcSend).toHaveBeenCalledWith("post:close");
-    // The real post shell clears pagedata and unmounts create.vue on post:close.
-    composer.payload.value = {};
-    await flush();
-    app.unmount();
-    mounted = false;
-    hydration.resolve({
-      ok: true,
-      data: {
-        posts: [
-          {
-            uri: providerMethods.bluesky.posted.uri,
-            cid: "cid",
-            author: { did: "did:plc:user", handle: "user.test" },
-            record: { text: "approved post" },
-          },
-        ],
-      },
-    });
-    await flush();
-    expect(ipcSend).toHaveBeenCalledWith(
-      "timeline:add-post",
-      expect.objectContaining({ userId: "user", timelineId: "timeline" }),
-    );
+    expect(apiCalls("bluesky:getPosts")).toHaveLength(0);
   });
+
   it.each(["misskey", "mastodon", "bluesky"] as const)(
     "keeps the approved %s text and account immutable while uploading",
     async (type) => {
@@ -326,10 +299,10 @@ describe("composer operation isolation", () => {
       composer.body().props["onUpdate:modelValue"]("later edit");
       upload.resolve({ ok: true, data: providerMethods[type].uploaded });
       await pending;
-      const request = apiCalls(providerMethods[type].post)[0];
+      const { context, request } = publicationCalls(type)[0];
+      expect(context).toEqual({ instanceId: "1", userId: "user", mode: "post" });
       expect(request.text ?? request.status).toBe("approved snapshot");
-      if (type === "bluesky") expect(request.did).toBe("did:plc:user");
-      else expect(request).toMatchObject({ token: "user", instanceUrl: "https://1.example.test" });
+      expect(request).not.toHaveProperty("token");
       expect(ipcSend).toHaveBeenCalledWith("post:close");
     },
   );
@@ -348,7 +321,7 @@ describe("composer operation isolation", () => {
             ? upload.promise
             : original(event, payload),
         );
-        const before = apiCalls(providerMethods[type].post).length;
+        const before = publicationCalls(type).length;
         const pending = composer.send();
         await flush();
         composer.payload.value = {
@@ -359,7 +332,7 @@ describe("composer operation isolation", () => {
         composer.body().props["onUpdate:modelValue"]("replacement private draft");
         upload.resolve({ ok: true, data: providerMethods[type].uploaded });
         await pending;
-        expect(apiCalls(providerMethods[type].post)).toHaveLength(before);
+        expect(publicationCalls(type)).toHaveLength(before);
         expect(composer.body().value).toBe("replacement private draft");
         expect(ipcSend).not.toHaveBeenCalledWith("post:close");
         app.unmount();
@@ -380,16 +353,14 @@ describe("composer operation isolation", () => {
         await nextTick();
         const publication = deferred();
         ipcInvoke.mockImplementation((event, payload) =>
-          event === "api" && payload.method === providerMethods[type].post
-            ? publication.promise
-            : original(event, payload),
+          event === "post:draft" && payload.action === "publish" ? publication.promise : original(event, payload),
         );
         const pending = composer.send();
         await flush();
         composer.payload.value = { timelineId: "other-timeline", userId: "other" };
         await flush();
         composer.body().props["onUpdate:modelValue"]("new private draft");
-        publication.resolve(ok ? { ok: true, data: providerMethods[type].posted } : failure);
+        publication.resolve(ok ? succeededPost() : failedPost);
         await pending;
         expect(composer.body().value).toBe("new private draft");
         expect(ipcSend).not.toHaveBeenCalledWith("post:close");
@@ -409,7 +380,7 @@ describe("composer operation isolation", () => {
       current = deferred();
     let count = 0;
     ipcInvoke.mockImplementation((event, payload) =>
-      event === "api" && payload.method === "mastodon:postStatus"
+      event === "post:draft" && payload.action === "publish"
         ? ++count === 1
           ? old.promise
           : current.promise
@@ -426,10 +397,10 @@ describe("composer operation isolation", () => {
     await nextTick();
     const second = composer.send();
     await flush();
-    old.resolve({ ok: true, data: { id: "old" } });
+    old.resolve(succeededPost("old"));
     await first;
     expect(composer.find((node) => node.props.class?.includes("post-action")).props.disabled).toBe(true);
-    current.resolve({ ok: true, data: { id: "new" } });
+    current.resolve(succeededPost("new"));
     await second;
     expect(ipcSend.mock.calls.filter(([event]) => event === "post:close")).toHaveLength(1);
   });
@@ -471,7 +442,7 @@ describe("composer operation isolation", () => {
     mounted = false;
     upload.resolve({ ok: true, data: providerMethods.mastodon.uploaded });
     await pending;
-    expect(apiCalls("mastodon:postStatus")).toHaveLength(0);
+    expect(publicationCalls("mastodon")).toHaveLength(0);
     expect(ipcSend).not.toHaveBeenCalledWith("post:close");
   });
 });
@@ -496,13 +467,13 @@ describe("Mastodon composer", () => {
       .find((node) => node.props.class === "file-input")
       .props.onChange({ target: { files: [new File(["video"], "video.mp4", { type: "video/mp4" })], value: "" } });
     await composer.send();
-    expect(apiCalls("mastodon:postStatus")).toHaveLength(0);
+    expect(publicationCalls("mastodon")).toHaveLength(0);
     expect(ipcSend).not.toHaveBeenCalledWith("post:close");
     finishRead();
     await selection;
     await composer.send();
     expect(apiCalls("mastodon:uploadMedia")[0]).toMatchObject({ fileDataBase64: "dmlkZW8=", fileType: "video/mp4" });
-    expect(apiCalls("mastodon:postStatus")[0].mediaIds).toEqual(["media"]);
+    expect(publicationCalls("mastodon")[0].request.mediaIds).toEqual(["media"]);
   });
   it.each(["selection", "paste"])("uploads only the %s File's bytes, ignoring a forged native path", async (source) => {
     const composer = await mount();
@@ -537,7 +508,7 @@ describe("Mastodon composer", () => {
     composer.field("language").props["onUpdate:modelValue"]("EN");
     await nextTick();
     await composer.send();
-    expect(apiCalls("mastodon:postStatus")[0]).toMatchObject({
+    expect(publicationCalls("mastodon")[0].request).toMatchObject({
       status: "本文",
       inReplyToId: "parent",
       visibility: "private",
@@ -559,7 +530,7 @@ describe("Mastodon composer", () => {
     composer.body().props["onUpdate:modelValue"]("新しい投稿");
     await nextTick();
     await composer.send();
-    const payload = apiCalls("mastodon:postStatus")[0];
+    const payload = publicationCalls("mastodon")[0].request;
     expect(payload).toMatchObject({ status: "新しい投稿", spoilerText: "", sensitive: false });
     expect(payload).not.toHaveProperty("visibility");
     expect(payload).not.toHaveProperty("language");
@@ -573,7 +544,7 @@ describe("Mastodon composer", () => {
     composer.find((node) => node.props["aria-controls"] === "mastodon-post-options").props.onClick();
     await nextTick();
     await composer.send();
-    expect(apiCalls("mastodon:postStatus")).toHaveLength(0);
+    expect(publicationCalls("mastodon")).toHaveLength(0);
     expect(composer.field("language").focus).toHaveBeenCalledOnce();
     expect(composer.field("language").props["aria-invalid"]).toBe(true);
   });
@@ -583,14 +554,14 @@ describe("Mastodon composer", () => {
     expect(composer.all().some((node) => node.props.class === "mastodon-options")).toBe(false);
     await composer.send();
     expect(apiCalls("mastodon:reblog")[0]).toMatchObject({ id: "original" });
-    expect(apiCalls("mastodon:postStatus")).toHaveLength(0);
+    expect(publicationCalls("mastodon")).toHaveLength(0);
   });
 
   it("updates edited or cleared alt text after a failed post, and blocks posting if the update fails", async () => {
     const original = ipcInvoke.getMockImplementation()!;
     let failDescription = false;
     ipcInvoke.mockImplementation(async (event, payload) => {
-      if (event === "api" && payload.method === "mastodon:postStatus") return failure;
+      if (event === "post:draft" && payload.action === "publish") return failedPost;
       if (event === "api" && payload.method === "mastodon:updateMedia" && failDescription) return failure;
       return original(event, payload);
     });
@@ -615,14 +586,14 @@ describe("Mastodon composer", () => {
     failDescription = true;
     await composer.send();
     expect(apiCalls("mastodon:updateMedia")[1].description).toBe("");
-    expect(apiCalls("mastodon:postStatus")).toHaveLength(2);
+    expect(publicationCalls("mastodon")).toHaveLength(2);
     expect(apiCalls("mastodon:uploadMedia")).toHaveLength(1);
     expect(composer.all().some((node) => node.text.includes("説明を保存できませんでした"))).toBe(true);
 
     failDescription = false;
     await composer.send();
     expect(apiCalls("mastodon:updateMedia")[2].description).toBe("");
-    expect(apiCalls("mastodon:postStatus")).toHaveLength(3);
+    expect(publicationCalls("mastodon")).toHaveLength(3);
     expect(apiCalls("mastodon:uploadMedia")).toHaveLength(1);
   });
 });

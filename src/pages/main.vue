@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { usePublishedPostStore } from "@/store/publishedPost";
+import type { PublishedPost } from "@shared/types/postDraft";
 import { useStore } from "@/store";
 import { useSettingsStore } from "@/store/settings";
 import { useTimelineStore } from "@/store/timeline";
@@ -13,6 +15,10 @@ const timelineStore = useTimelineStore();
 const settingsStore = useSettingsStore();
 const { initStream, disconnectAllStreams, setupIpcHandlers } = useStream();
 const disposeIpcHandlers = setupIpcHandlers();
+const publishedPostStore = usePublishedPostStore();
+const disposePublicationListener = window.ipc?.on("post:published", (_, post: PublishedPost) => {
+  publishedPostStore.receive(post);
+});
 
 window.ipc?.on("set-mode", (_, { mode, reflect }) => {
   console.info(mode);
@@ -76,6 +82,7 @@ onBeforeMount(async () => {
 
 onBeforeUnmount(() => {
   disposeIpcHandlers();
+  disposePublicationListener?.();
   disconnectAllStreams();
 });
 </script>

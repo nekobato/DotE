@@ -29,11 +29,13 @@ describe("Mastodon composer API requests", () => {
         spoilerText: "内容の警告",
         visibility,
         language: "ja",
+        idempotencyKey: "attempt-id",
       });
       const [url, options] = fetch.mock.calls[0];
       expect(url).toBe("https://mastodon.example/api/v1/statuses");
       expect(options.method).toBe("POST");
       expect(options.headers.Authorization).toBe("Bearer test-token");
+      expect(options.headers["Idempotency-Key"]).toBe("attempt-id");
       expect(JSON.parse(options.body)).toEqual({
         status: "本文",
         in_reply_to_id: "parent",
@@ -49,6 +51,7 @@ describe("Mastodon composer API requests", () => {
   it("leaves omitted visibility and language to the server", async () => {
     await mastodonPostStatus({ ...account, status: "本文", sensitive: false, spoilerText: "" });
     expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ status: "本文", sensitive: false, spoiler_text: "" });
+    expect(fetch.mock.calls[0][1].headers["Idempotency-Key"]).toBeUndefined();
   });
 
   it("uploads each attachment's description alongside its file", async () => {

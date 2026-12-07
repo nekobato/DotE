@@ -1,3 +1,4 @@
+import type { BlueskyReplyRef, BlueskyPostRef } from "@shared/types/bluesky";
 import {
   AppBskyActorDefs,
   AppBskyEmbedExternal,
@@ -31,15 +32,7 @@ export const blueskyDiscoveryLabel = ({ channel, options }: Timeline): string | 
   if (channel === "bluesky:search") return options.query ? `検索: ${options.query}` : blueskyChannelsMap[channel];
 };
 
-export type BlueskyPostRef = {
-  uri: string;
-  cid: string;
-};
-
-export type BlueskyReplyRef = {
-  root: BlueskyPostRef;
-  parent: BlueskyPostRef;
-};
+export type { BlueskyPostRef, BlueskyReplyRef } from "@shared/types/bluesky";
 
 /**
  * Narrow an unknown value to a plain object-like record.

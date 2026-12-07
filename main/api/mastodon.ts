@@ -488,6 +488,7 @@ export const mastodonPostStatus = async ({
   spoilerText,
   visibility,
   language,
+  idempotencyKey,
 }: {
   instanceUrl: string;
   token: string;
@@ -498,12 +499,15 @@ export const mastodonPostStatus = async ({
   spoilerText?: string;
   visibility?: "public" | "unlisted" | "private" | "direct";
   language?: string;
+  idempotencyKey?: string;
 }) => {
   const url = new URL(`/api/v1/statuses`, instanceUrl).toString();
   return requestJson(url, {
     method: "POST",
+    ...(idempotencyKey ? { timeout: 30_000 } : {}),
     headers: {
       ...baseHeader,
+      ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
       Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({
