@@ -18,7 +18,8 @@ import type { ApiErrorPayload, ApiInvokeResult } from "../shared/types/ipc";
 import { notifyOAuthRedirect } from "./oauth/callback-router";
 import { APP_PROTOCOL_PREFIX, APP_PROTOCOL_SCHEME } from "./oauth/constants";
 import { getFonts } from "font-list";
-import { trustedIpcHandler } from "./windows/windowSecurity";
+import { isTrustedIpcSender, trustedIpcHandler } from "./windows/windowSecurity";
+import { createPostDraftService } from "./postDrafts";
 
 const isElectronRuntime = Boolean(process.versions?.electron);
 const electronApp = (electron as unknown as { app?: typeof app }).app ?? app;
@@ -107,6 +108,16 @@ const registerCustomProtocolClient = () => {
 let mainWindow: BrowserWindow | null = null;
 let mediaViewerWindow: BrowserWindow | null = null;
 let postWindow: BrowserWindow | null = null;
+let allowQuit = false;
+let postQuitTimer: NodeJS.Timeout | undefined;
+
+const finishPostQuit = () => {
+  if (!postQuitTimer) return;
+  clearTimeout(postQuitTimer);
+  postQuitTimer = undefined;
+  allowQuit = true;
+  electronApp.quit();
+};
 
 const normalizeApiError = (error: unknown, fallback: Partial<ApiErrorPayload> = {}): ApiErrorPayload => {
   if (error instanceof ApiError) {
@@ -214,6 +225,17 @@ const start = async () => {
   mainWindow.webContents.on("render-process-gone", resumeShortcuts);
   mediaViewerWindow = createMediaViewerWindow();
   postWindow = createPostWindow();
+  const postDraft = createPostDraftService({
+    directory: path.join(electronApp.getPath("userData"), "post-drafts-v1"),
+    getAccount: ({ userId, instanceId }) => {
+      const user = db.getUserAll().find((item) => item.id === userId && item.instanceId === instanceId);
+      const instance = db.getInstanceAll().find((item) => item.id === instanceId);
+      if (user && instance) return { user, instance };
+    },
+    onPublished: (post) => {
+      if (mainWindow && !mainWindow.webContents.isDestroyed()) mainWindow.webContents.send("post:published", post);
+    },
+  });
 
   mainWindow.webContents.on("did-finish-load", () => {
     mainWindow?.webContents.send("app:update-state", getAutoUpdateState());
@@ -268,7 +290,13 @@ const start = async () => {
         break;
       case "post:close":
         postWindow?.webContents.send(event, data);
-        postWindow?.close();
+        postWindow?.hide();
+        break;
+      case "post:hide":
+        postWindow?.hide();
+        break;
+      case "post:quit-ready":
+        finishPostQuit();
         break;
       case "post:reaction":
       case "post:repost":
@@ -294,7 +322,10 @@ const start = async () => {
         throw new Error(`${event} is not defined event.`);
     }
   });
-  ipcMain.on("renderer-event", onRendererEvent);
+  ipcMain.on("renderer-event", (event, name, payload) => {
+    if ((name === "post:hide" || name === "post:quit-ready") && event.sender !== postWindow?.webContents) return;
+    return onRendererEvent(event, name, payload);
+  });
 
   // invoke
   const onRendererInvoke = trustedIpcHandler(async (event: string, payload?: any) => {
@@ -321,6 +352,8 @@ const start = async () => {
           });
           return { ok: false, error: errorPayload } satisfies ApiInvokeResult<unknown>;
         }
+      case "post:draft":
+        return postDraft(data);
       case "db:get-users":
         return db.getUserAll();
       case "db:upsert-user":
@@ -363,6 +396,9 @@ const start = async () => {
   });
   ipcMain.handle("renderer-event", (event, name, payload) => {
     if (name === "shortcuts:set-recording" && event.sender !== mainWindow?.webContents) return false;
+    if (name === "post:draft" && (event.sender !== postWindow?.webContents || !isTrustedIpcSender(event))) {
+      throw new Error("下書きは投稿ウィンドウから操作してください");
+    }
     return onRendererInvoke(event, name, payload);
   });
 
@@ -383,7 +419,15 @@ const start = async () => {
 };
 
 if (isElectronRuntime && electronApp) {
-  electronApp.on("before-quit", () => {
+  electronApp.on("before-quit", (event) => {
+    if (!allowQuit && postWindow?.isVisible() && !postWindow.webContents.isDestroyed()) {
+      event.preventDefault();
+      if (!postQuitTimer) {
+        postQuitTimer = setTimeout(finishPostQuit, 2_000);
+        postWindow.webContents.send("post:prepare-quit");
+      }
+      return;
+    }
     globalShortcut.setSuspended(false);
     globalShortcut.unregisterAll();
     postWindow?.removeAllListeners();

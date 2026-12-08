@@ -100,3 +100,46 @@ describe("timeline fetch isolation", () => {
     },
   );
 });
+
+it("reads the confirmed Bluesky post independently of the composer and leaves creation untouched", async () => {
+  vi.useFakeTimers();
+  try {
+    const { root, pending, resolve } = setup("bluesky", false);
+    resolve({ ok: true, data: { feed: [] } });
+    await pending;
+    root.timelines[0].available = true;
+    root.timelines[1].available = false;
+    const { usePublishedPostStore } = await import("./publishedPost");
+    const publication = usePublishedPostStore();
+    const uri = "at://did:plc:test/app.bsky.feed.post/new";
+    const post = {
+      uri,
+      cid: "cid",
+      author: { did: "did:plc:test", handle: "test.example" },
+      indexedAt: "2026-12-07T01:02:00Z",
+      record: { $type: "app.bsky.feed.post", text: "sent", createdAt: "2026-12-07T01:02:00Z" },
+    };
+    invoke
+      .mockClear()
+      .mockResolvedValueOnce({ ok: true, data: { posts: [] } })
+      .mockResolvedValueOnce({ ok: true, data: { posts: [post] } });
+    publication.receive({
+      context: { userId: "user", instanceId: "instance", mode: "post" },
+      platform: "bluesky",
+      id: uri,
+      timelineId: "source",
+    });
+    expect(publication.current).toMatchObject({ reflecting: true });
+    expect(root.timelines[0].posts).toEqual([]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(publication.current).toMatchObject({ reflecting: false });
+    expect(root.timelines[0].posts).toMatchObject([{ id: uri }]);
+    expect(invoke.mock.calls).toEqual([
+      ["api", { method: "bluesky:getPosts", did: "did:plc:test", uris: [uri] }],
+      ["api", { method: "bluesky:getPosts", did: "did:plc:test", uris: [uri] }],
+    ]);
+    publication.dismiss("user");
+  } finally {
+    vi.useRealTimers();
+  }
+});

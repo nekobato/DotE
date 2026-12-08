@@ -40,7 +40,7 @@ export function createPostWindow() {
 
   win.on("close", (e) => {
     e.preventDefault();
-    win.hide();
+    win.webContents.send("post:request-close");
   });
 
   return win;

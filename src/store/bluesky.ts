@@ -272,9 +272,10 @@ export const useBlueskyStore = defineStore("bluesky", () => {
     }
 
     if (timeline.readmoreLocked) {
+      const visibleIds = new Set(timeline.posts.map(({ id }) => id));
       timeline.pendingNewPosts = mergeBlueskyFeedItemsByDateDesc(
         timeline.pendingNewPosts as BlueskyFeedPost[],
-        nextPosts,
+        nextPosts.filter((post) => !visibleIds.has(resolveBlueskyFeedItemId(post))),
       );
       return;
     }
