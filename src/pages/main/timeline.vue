@@ -13,6 +13,7 @@ import PostList from "@/components/PostList.vue";
 import ReadMore from "@/components/Readmore.vue";
 import TimelineHeader from "@/components/TimelineHeader.vue";
 import DoteKiraKiraLoading from "@/components/common/DoteKirakiraLoading.vue";
+import TimelineEmptyState from "@/components/common/TimelineEmptyState.vue";
 import ScrollToTop from "@/components/ScrollToTop.vue";
 import PostThreadView from "@/components/PostThread/PostThreadView.vue";
 import BlueskyFeedPicker from "@/components/BlueskyDiscovery/BlueskyFeedPicker.vue";
@@ -264,6 +265,38 @@ const bookmarkTimeline = computed(() => timelineStore.current?.mastodonBookmarks
 const discoveryTimeline = computed(() =>
   isBlueskyDiscoveryChannel(timelineStore.current?.channel) ? timelineStore.current?.bluesky : undefined,
 );
+const hasTimelineItems = computed(
+  () => !!(timelineStore.current?.posts.length || timelineStore.current?.notifications.length),
+);
+const timelineLoading = computed(
+  () =>
+    !hasTimelineItems.value &&
+    !blueskyReconnectUser.value &&
+    !bookmarkTimeline.value?.loaded &&
+    !discoveryTimeline.value?.discoveryLoaded &&
+    !timelineStore.current?.initialLoadState,
+);
+const timelineEmptyMessage = computed(() => {
+  const active = timelineStore.current;
+  if (!active || hasTimelineItems.value || blueskyReconnectUser.value) return;
+
+  if (active.channel === "mastodon:bookmarks") {
+    const bookmarks = bookmarkTimeline.value;
+    if (bookmarks?.loaded && !bookmarks.loading && !bookmarks.error && !bookmarks.nextCursor) {
+      return "ブックマークはありません";
+    }
+    return;
+  }
+  if (isBlueskyDiscoveryChannel(active.channel)) {
+    const discovery = discoveryTimeline.value;
+    if (discovery?.discoveryLoaded && !discovery.discoveryError && !discovery.cursor) {
+      return "表示できる投稿はありません";
+    }
+    return;
+  }
+  if (active.initialLoadState !== "ready" || active.bluesky?.cursor) return;
+  return timelineStore.isCurrentNotificationTimeline ? "通知はありません" : "表示できる投稿はありません";
+});
 const addBlueskyFeed = async (feed: BlueskyFeedEntry) => {
   const userId = timelineStore.currentUser?.id;
   const origin = currentView.value;
@@ -737,6 +770,7 @@ onBeforeUnmount(() => {
       @scroll="onScroll"
       :class="{
         'is-adding': state.isAdding,
+        'is-empty': timelineEmptyMessage,
       }"
     >
       <PostList v-if="timelineStore.current?.posts?.length || timelineStore.current?.notifications.length">
@@ -854,16 +888,7 @@ onBeforeUnmount(() => {
         />
       </PostList>
       <MisskeyAdCarousel v-if="ads.length" :items="ads" />
-      <DoteKiraKiraLoading
-        class="timeline-loading"
-        v-if="
-          !blueskyReconnectUser &&
-          !bookmarkTimeline?.loaded &&
-          !discoveryTimeline?.discoveryLoaded &&
-          !timelineStore.current?.posts?.length &&
-          !timelineStore.current?.notifications.length
-        "
-      />
+      <DoteKiraKiraLoading v-if="timelineLoading" class="timeline-loading" />
       <MastodonFeedback v-if="bookmarkTimeline?.error" :error="bookmarkTimeline.error" action="ブックマークを取得">
         <button
           v-if="!bookmarkTimeline.nextCursor"
@@ -874,25 +899,10 @@ onBeforeUnmount(() => {
           再試行
         </button>
       </MastodonFeedback>
-      <p
-        v-else-if="bookmarkTimeline?.loaded && !bookmarkTimeline.nextCursor && !timelineStore.current?.posts.length"
-        class="discovery-status"
-        role="status"
-      >
-        ブックマークはありません
-      </p>
       <p v-if="!blueskyReconnectUser && discoveryTimeline?.discoveryError" class="discovery-status" role="status">
         {{ discoveryTimeline.discoveryError }}
       </p>
-      <p
-        v-else-if="
-          discoveryTimeline?.discoveryLoaded && !discoveryTimeline.cursor && !timelineStore.current?.posts.length
-        "
-        class="discovery-status"
-        role="status"
-      >
-        表示できる投稿はありません
-      </p>
+      <TimelineEmptyState v-if="timelineEmptyMessage" :message="timelineEmptyMessage" />
       <ReadMore v-if="!blueskyReconnectUser && !isHazeMode" />
     </div>
     <ScrollToTop v-if="!currentView" :visible="canScrollToTop" @scrollToTop="scrollToTop" />
@@ -1059,6 +1069,11 @@ body::-webkit-scrollbar {
   overflow-x: hidden;
   overflow-y: auto;
   scroll-behavior: smooth;
+  &.is-empty {
+    display: flex;
+    flex-direction: column;
+  }
+
   &.is-adding {
     overflow-y: hidden;
   }

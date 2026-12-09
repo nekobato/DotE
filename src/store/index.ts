@@ -36,6 +36,7 @@ export type DotEPost = MisskeyNote | MastodonToot | BlueskyFeedPost;
 export type TimelineStore = Timeline & {
   posts: DotEPost[];
   notifications: MisskeyEntities.Notification[] | MastodonNotification[] | BlueskyNotification[];
+  initialLoadState?: "ready" | "error";
   mastodonNotificationReadId?: string;
   mastodonBookmarks?: {
     loaded: boolean;

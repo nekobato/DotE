@@ -4,7 +4,7 @@ import type { useTimelineStore } from "./timeline";
 /** Bind every response to the original timeline object, account, provider and query. */
 export const captureTimelineRequest = (
   store: ReturnType<typeof useStore>,
-  timeline: ReturnType<typeof useTimelineStore>,
+  timeline: Pick<ReturnType<typeof useTimelineStore>, "current">,
 ) => {
   const target = timeline.current;
   const fingerprint = (): string | undefined => {

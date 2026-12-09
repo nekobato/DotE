@@ -637,13 +637,14 @@ export const useMisskeyStore = defineStore("misskey", () => {
 
     if (!request.isValid()) return;
     const data = unwrapApiResult(result, `${timeline.currentInstance?.name}のタイムラインを取得できませんでした`);
-    if (!data) return;
+    if (!Array.isArray(data)) return false;
 
     if (target.channel === "misskey:notifications") {
       timeline.setNotifications(data, target.id);
     } else if (timeline.current?.id === target.id && timeline.current.channel === target.channel) {
       timeline.setPosts(data);
     }
+    return true;
   };
 
   const fetchDiffPosts = async () => {

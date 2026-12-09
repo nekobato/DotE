@@ -10,6 +10,7 @@ import { useBlueskyStore } from "@/store/bluesky";
 import { uniqueBlueskyFeedItems } from "@/utils/bluesky";
 import BlueskyPost from "@/components/PostItem/BlueskyPost.vue";
 import PostList from "@/components/PostList.vue";
+import TimelineEmptyState from "@/components/common/TimelineEmptyState.vue";
 import BlueskyViewHeader from "./BlueskyViewHeader.vue";
 
 const { destination, backLabel, userId, instanceUrl, canDelete } = defineProps<{
@@ -202,7 +203,13 @@ onBeforeUnmount(() => {
       </div>
       <p v-if="saveError" class="status" role="alert">検索条件を保存できませんでした</p>
     </div>
-    <div ref="scroll" class="results" data-view-scroll :aria-busy="loading">
+    <div
+      ref="scroll"
+      class="results"
+      :class="{ 'is-empty': loaded && !loading && !failed && !posts.length && !cursor }"
+      data-view-scroll
+      :aria-busy="loading"
+    >
       <PostList v-if="posts.length">
         <BlueskyPost
           v-for="post in posts"
@@ -228,7 +235,7 @@ onBeforeUnmount(() => {
         <button type="button" class="nn-button size-xsmall" @click="loadMore">再試行</button>
       </div>
       <template v-else-if="loaded">
-        <p v-if="!posts.length && !cursor" class="status" role="status">表示できる投稿はありません</p>
+        <TimelineEmptyState v-if="!posts.length && !cursor" message="表示できる投稿はありません" />
         <button v-if="cursor" type="button" class="next-page nn-button type-ghost" @click="loadMore">
           次の投稿を表示
         </button>
@@ -302,6 +309,12 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow: hidden auto;
   overscroll-behavior-y: contain;
+
+  &.is-empty {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+  }
 }
 
 .next-page {

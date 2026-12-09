@@ -47,7 +47,7 @@ export function useTimelineReadmore() {
     if (timelineStore.current?.channel === "mastodon:bookmarks") {
       return Boolean(timelineStore.current.mastodonBookmarks?.nextCursor);
     }
-    if (isBlueskyDiscoveryChannel(timelineStore.current?.channel)) {
+    if (timelineStore.currentInstance?.type === "bluesky") {
       return Boolean(timelineStore.current?.bluesky?.cursor);
     }
     return (

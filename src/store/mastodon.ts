@@ -327,7 +327,7 @@ export const useMastodonStore = defineStore("mastodon", () => {
 
     if (!request.isValid()) return;
     const data = unwrapApiResult(result, `${instance.name}のタイムラインを取得できませんでした`);
-    if (!data) return;
+    if (!Array.isArray(data)) return false;
 
     if (target.channel === "mastodon:notifications") {
       if (markerResult) {
@@ -339,6 +339,7 @@ export const useMastodonStore = defineStore("mastodon", () => {
       observeBookmarks(user.id, data, version);
       timeline.setPosts(data);
     }
+    return true;
   };
 
   const fetchDiffPosts = async () => {
