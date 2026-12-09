@@ -16,6 +16,7 @@ import { mastodonChannelsMap } from "@/utils/mastodon";
 import { misskeyChannelsMap } from "@/utils/misskey";
 import { blueskyChannelsMap, blueskyDiscoveryLabel } from "@/utils/bluesky";
 import type { BlueskyDiscoveryDestination } from "@/types/bluesky-discovery";
+import type { MastodonDiscoveryDestination } from "@/types/mastodon-discovery";
 import { resolvePlatformIconUrl } from "@/utils/platformIcon";
 import { webSocketState } from "@/utils/misskeyStream";
 import {
@@ -72,7 +73,10 @@ const isDetailVisible = ref(false);
 const detailRef = ref(null);
 const toggleButtonRef = ref<HTMLButtonElement | null>(null);
 const emit = defineEmits<{
-  openDiscovery: [destination: BlueskyDiscoveryDestination, trigger: HTMLButtonElement | null];
+  openDiscovery: [
+    destination: BlueskyDiscoveryDestination | Extract<MastodonDiscoveryDestination, { kind: "mastodonSearch" }>,
+    trigger: HTMLButtonElement | null,
+  ];
   selectTimeline: [];
 }>();
 
@@ -156,6 +160,7 @@ const currentLabel = computed(() => {
   return timeline && (blueskyDiscoveryLabel(timeline) ?? getChannelLabel(timeline.channel));
 });
 const isBluesky = computed(() => timelineStore.currentInstance?.type === "bluesky");
+const isMastodon = computed(() => timelineStore.currentInstance?.type === "mastodon");
 
 const timelineWithImages = computed(() => {
   return store.$state.timelines.map((timeline) => {
@@ -197,7 +202,7 @@ const shouldShowLocalUpdateCountdown = computed(() => {
   if (!interval || channel === "bluesky:search") return false;
   if (type === "misskey") return false;
   if (type === "bluesky") return true;
-  if (type === "mastodon" && channel !== "mastodon:notifications") return true;
+  if (type === "mastodon" && channel !== "mastodon:notifications" && channel !== "mastodon:bookmarks") return true;
   return false;
 });
 
@@ -244,7 +249,7 @@ const toggleMenu = () => {
   isDetailVisible.value = !isDetailVisible.value;
 };
 
-const openDiscovery = (kind: "search" | "addFeed") => {
+const openDiscovery = (kind: "search" | "addFeed" | "mastodonSearch") => {
   isDetailVisible.value = false;
   emit("openDiscovery", { kind }, toggleButtonRef.value);
 };
@@ -342,16 +347,17 @@ const headerActionButtons = computed<HeaderActionButton[]>(() => {
         ]
       : [];
 
-  const searchActions = isBluesky.value
-    ? [
-        {
-          className: "search",
-          icon: "mingcute:search-line",
-          title: "投稿検索",
-          onClick: () => openDiscovery("search"),
-        },
-      ]
-    : [];
+  const searchActions =
+    isBluesky.value || isMastodon.value
+      ? [
+          {
+            className: "search",
+            icon: "mingcute:search-line",
+            title: isMastodon.value ? "検索" : "投稿検索",
+            onClick: () => openDiscovery(isMastodon.value ? "mastodonSearch" : "search"),
+          },
+        ]
+      : [];
   return [
     ...baseHeaderActionButtons.slice(0, 2),
     ...searchActions,

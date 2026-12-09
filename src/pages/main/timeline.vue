@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // Vue関連
-import { computed, nextTick, reactive, ref, onBeforeUnmount, onMounted, watch } from "vue";
+import { computed, nextTick, provide, reactive, ref, onBeforeUnmount, onMounted, watch } from "vue";
+import { useRouter } from "vue-router";
 
 // 外部ライブラリ
 import { AppBskyFeedDefs } from "@atproto/api";
@@ -17,6 +18,10 @@ import PostThreadView from "@/components/PostThread/PostThreadView.vue";
 import BlueskyFeedPicker from "@/components/BlueskyDiscovery/BlueskyFeedPicker.vue";
 import BlueskyPostListView from "@/components/BlueskyDiscovery/BlueskyPostListView.vue";
 import BlueskyViewHeader from "@/components/BlueskyDiscovery/BlueskyViewHeader.vue";
+import MastodonFeedback from "@/components/MastodonDiscovery/MastodonFeedback.vue";
+import MastodonProfileView from "@/components/MastodonDiscovery/MastodonProfileView.vue";
+import MastodonReportDialog from "@/components/MastodonDiscovery/MastodonReportDialog.vue";
+import MastodonSearchView from "@/components/MastodonDiscovery/MastodonSearchView.vue";
 
 // コンポーネント - プラットフォーム固有
 import BlueskyPost from "@/components/PostItem/BlueskyPost.vue";
@@ -37,9 +42,12 @@ import { useMisskeyStore } from "@/store/misskey";
 
 // 型定義
 import type {
+  MastodonAccount,
   MastodonNotification as MastodonNotificationType,
+  MastodonReportTarget,
   MastodonToot as MastodonTootType,
 } from "@/types/mastodon";
+import { mastodonViewActionsKey } from "@/types/mastodon-discovery";
 import type { BlueskyNotification as BlueskyNotificationType } from "@/types/bluesky";
 import type { BlueskyFeedEntry } from "@shared/types/bluesky";
 import { MisskeyEntities, type MisskeyNote as MisskeyNoteType } from "@shared/types/misskey";
@@ -61,6 +69,7 @@ import { useTimelineNavigation } from "@/composables/useTimelineNavigation";
 import { useTimelineState } from "@/composables/useTimelineState";
 
 const store = useStore();
+const router = useRouter();
 const timelineStore = useTimelineStore();
 const mastodonStore = useMastodonStore();
 const misskeyStore = useMisskeyStore();
@@ -222,11 +231,36 @@ const {
 } = useTimelineNavigation(
   timelineContainer,
   () => timelineStore.isCurrentNotificationTimeline,
-  (destination) =>
-    !isHazeMode.value &&
-    timelineStore.currentInstance?.type === (destination.kind === "thread" ? destination.target.platform : "bluesky"),
+  (destination) => {
+    if (isHazeMode.value) return false;
+    const platform = timelineStore.currentInstance?.type;
+    if (destination.kind === "thread") return platform === destination.target.platform;
+    if (destination.kind === "mastodonSearch" || destination.kind === "mastodonProfile") return platform === "mastodon";
+    return platform === "bluesky";
+  },
 );
+const mastodonUserId = computed(() =>
+  timelineStore.currentInstance?.type === "mastodon" ? timelineStore.currentUser?.id : undefined,
+);
+const mastodonReport = ref<MastodonReportTarget>();
+const isOwnMastodonAccount = (account: MastodonAccount) =>
+  !!mastodonUserId.value && (account.acct || account.username) === timelineStore.currentUser?.name;
+provide(mastodonViewActionsKey, {
+  userId: mastodonUserId,
+  isOwnAccount: isOwnMastodonAccount,
+  openProfile: (account, trigger) => {
+    if (account.id) openView({ kind: "mastodonProfile", account }, trigger);
+  },
+  openReport: (target) => {
+    if (mastodonUserId.value && target.account.id && !isOwnMastodonAccount(target.account))
+      mastodonReport.value = target;
+  },
+  openSettings: () => {
+    void router.push({ name: "MainSettings" });
+  },
+});
 const isThread = computed(() => currentView.value?.destination.kind === "thread");
+const bookmarkTimeline = computed(() => timelineStore.current?.mastodonBookmarks);
 const discoveryTimeline = computed(() =>
   isBlueskyDiscoveryChannel(timelineStore.current?.channel) ? timelineStore.current?.bluesky : undefined,
 );
@@ -611,11 +645,17 @@ watch(
     () => timelineStore.currentInstance?.type,
     () => timelineStore.currentInstance?.url,
   ],
-  () => void closeViews(),
+  () => {
+    mastodonReport.value = undefined;
+    void closeViews();
+  },
   { flush: "sync" },
 );
 watch(isHazeMode, (haze) => {
-  if (haze) void closeViews(true);
+  if (haze) {
+    mastodonReport.value = undefined;
+    void closeViews(true);
+  }
 });
 
 useNotificationReadSync(() => !currentView.value);
@@ -755,7 +795,6 @@ onBeforeUnmount(() => {
           :lineStyle="store.settings.postStyle"
           :canDelete="canDeleteMastodonPost(toot as MastodonTootType)"
           @refreshPost="mastodonStore.updatePost"
-          @favourite="mastodonStore.toggleFavourite"
           @boost="onMastodonBoost"
           @reply="onMastodonReply"
           @requestDelete="onMastodonDeleteRequest"
@@ -819,11 +858,29 @@ onBeforeUnmount(() => {
         class="timeline-loading"
         v-if="
           !blueskyReconnectUser &&
+          !bookmarkTimeline?.loaded &&
           !discoveryTimeline?.discoveryLoaded &&
           !timelineStore.current?.posts?.length &&
           !timelineStore.current?.notifications.length
         "
       />
+      <MastodonFeedback v-if="bookmarkTimeline?.error" :error="bookmarkTimeline.error" action="ブックマークを取得">
+        <button
+          v-if="!bookmarkTimeline.nextCursor"
+          class="nn-button size-xsmall"
+          type="button"
+          @click="mastodonStore.fetchBookmarks()"
+        >
+          再試行
+        </button>
+      </MastodonFeedback>
+      <p
+        v-else-if="bookmarkTimeline?.loaded && !bookmarkTimeline.nextCursor && !timelineStore.current?.posts.length"
+        class="discovery-status"
+        role="status"
+      >
+        ブックマークはありません
+      </p>
       <p v-if="!blueskyReconnectUser && discoveryTimeline?.discoveryError" class="discovery-status" role="status">
         {{ discoveryTimeline.discoveryError }}
       </p>
@@ -860,7 +917,9 @@ onBeforeUnmount(() => {
         </div>
       </section>
       <BlueskyPostListView
-        v-else-if="frame.destination.kind !== 'addFeed' && timelineStore.currentUser"
+        v-else-if="
+          (frame.destination.kind === 'author' || frame.destination.kind === 'search') && timelineStore.currentUser
+        "
         v-show="frame === currentView"
         :destination="frame.destination"
         :back-label="frame.backLabel"
@@ -874,7 +933,35 @@ onBeforeUnmount(() => {
         @delete-repost="onBlueskyDeleteRepost"
         @request-delete="onBlueskyDeleteRequest"
       />
+      <MastodonSearchView
+        v-else-if="frame.destination.kind === 'mastodonSearch' && mastodonUserId && timelineStore.currentInstance"
+        v-show="frame === currentView"
+        :back-label="frame.backLabel"
+        :user-id="mastodonUserId"
+        :instance-url="timelineStore.currentInstance.url"
+        @back="backFromView"
+        @reply="onMastodonReply"
+        @boost="onMastodonBoost"
+      />
+      <MastodonProfileView
+        v-else-if="frame.destination.kind === 'mastodonProfile' && mastodonUserId && timelineStore.currentInstance"
+        v-show="frame === currentView"
+        :initial-account="frame.destination.account"
+        :back-label="frame.backLabel"
+        :user-id="mastodonUserId"
+        :instance-url="timelineStore.currentInstance.url"
+        @back="backFromView"
+        @reply="onMastodonReply"
+        @boost="onMastodonBoost"
+      />
     </template>
+    <MastodonReportDialog
+      v-if="mastodonReport && mastodonUserId && timelineStore.currentInstance"
+      :target="mastodonReport"
+      :user-id="mastodonUserId"
+      :instance-url="timelineStore.currentInstance.url"
+      @closed="mastodonReport = undefined"
+    />
     <ElDialog
       v-model="deleteDialogVisible"
       class="post-delete-dialog"

@@ -93,6 +93,7 @@ export const useTimelineStore = defineStore("timeline", () => {
       posts,
       notifications,
       mastodonNotificationReadId,
+      mastodonBookmarks,
       bluesky,
       pendingNewPosts,
       readmoreLocked,

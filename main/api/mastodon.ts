@@ -1,9 +1,51 @@
 import { baseHeader } from "./request";
 import fetch from "electron-fetch";
-import { ApiError, buildMultipartFormData, requestFormData, requestJson, resolveUploadFileData } from "./helpers";
+import {
+  ApiError,
+  buildMultipartFormData,
+  requestFormData,
+  requestJson,
+  requestJsonWithHeaders,
+  resolveUploadFileData,
+} from "./helpers";
 import { getInstanceMetaCache, setInstanceMetaCache } from "../db";
+import {
+  MASTODON_SEARCH_PAGE_SIZE,
+  mastodonRelationshipActions,
+  type MastodonRelationshipAction,
+  type MastodonSearchType,
+} from "../../shared/types/mastodon";
 
 const INSTANCE_META_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+type MastodonAccess = { instanceUrl: string; token: string };
+
+const authorization = (token: string) => ({ ...baseHeader, Authorization: `Bearer ${token}` });
+
+const resourceId = (id: string) => {
+  if (!id || id === "." || id === "..") throw new Error("Invalid Mastodon resource ID");
+  return encodeURIComponent(id);
+};
+
+const nextPageCursor = (link: string | null, endpoint: URL) => {
+  const target = link?.match(/<([^>]+)>\s*;\s*rel=(?:"next"|next)(?=\s*(?:[,;]|$))/i)?.[1];
+  if (!target) return undefined;
+  try {
+    // Only use the cursor; never send the account token to a URL from a Link header.
+    return new URL(target, endpoint).searchParams.get("max_id") || undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const requestStatusPage = async (url: URL, token: string, limit: number, cursor?: string) => {
+  url.searchParams.set("limit", String(limit));
+  if (cursor) url.searchParams.set("max_id", cursor);
+  const { data: posts, headers } = await requestJsonWithHeaders<unknown[]>(url.href, {
+    headers: authorization(token),
+  });
+  return { posts, nextCursor: nextPageCursor(headers.get("link"), url) };
+};
 
 type MastodonGetMediaResult =
   | {
@@ -68,6 +110,91 @@ export const mastodonGetAccount = async ({ instanceUrl, token }: { instanceUrl: 
       Authorization: `Bearer ${token}`,
     },
   });
+};
+
+export const mastodonSearch = ({
+  instanceUrl,
+  token,
+  query,
+  type,
+  offset = 0,
+}: MastodonAccess & { query: string; type: MastodonSearchType; offset?: number }) => {
+  const url = new URL("/api/v2/search", instanceUrl);
+  const term = query.trim();
+  url.searchParams.set("q", term);
+  url.searchParams.set("type", type);
+  url.searchParams.set("limit", String(MASTODON_SEARCH_PAGE_SIZE));
+  if (offset > 0) url.searchParams.set("offset", String(offset));
+
+  const remoteAccount = type === "accounts" && /^@?[^@\s/]+@[^@\s/]+$/.test(term);
+  if (remoteAccount || /^https:\/\/\S+$/i.test(term)) url.searchParams.set("resolve", "true");
+
+  return requestJson(url.href, { headers: authorization(token) });
+};
+
+export const mastodonGetProfile = ({ instanceUrl, token, id }: MastodonAccess & { id: string }) => {
+  const url = new URL(`/api/v1/accounts/${resourceId(id)}`, instanceUrl);
+  return requestJson(url.href, { headers: authorization(token) });
+};
+
+export const mastodonGetAccountStatuses = ({
+  instanceUrl,
+  token,
+  id,
+  cursor,
+}: MastodonAccess & { id: string; cursor?: string }) =>
+  requestStatusPage(new URL(`/api/v1/accounts/${resourceId(id)}/statuses`, instanceUrl), token, 20, cursor);
+
+export const mastodonGetRelationship = async ({ instanceUrl, token, id }: MastodonAccess & { id: string }) => {
+  const url = new URL("/api/v1/accounts/relationships", instanceUrl);
+  url.searchParams.append("id[]", id);
+  const relationships = await requestJson<unknown[]>(url.href, { headers: authorization(token) });
+  return relationships[0] ?? null;
+};
+
+export const mastodonSetRelationship = ({
+  instanceUrl,
+  token,
+  id,
+  action,
+}: MastodonAccess & { id: string; action: MastodonRelationshipAction }) => {
+  if (!mastodonRelationshipActions.includes(action)) throw new Error("Invalid Mastodon relationship action");
+  const url = new URL(`/api/v1/accounts/${resourceId(id)}/${action}`, instanceUrl);
+  return requestJson(url.href, { method: "POST", headers: authorization(token) });
+};
+
+export const mastodonReport = ({
+  instanceUrl,
+  token,
+  accountId,
+  statusId,
+  comment,
+}: MastodonAccess & { accountId: string; statusId?: string; comment?: string }) => {
+  const url = new URL("/api/v1/reports", instanceUrl);
+  return requestJson(url.href, {
+    method: "POST",
+    headers: authorization(token),
+    body: JSON.stringify({ account_id: accountId, status_ids: statusId ? [statusId] : undefined, comment }),
+  });
+};
+
+export const mastodonGetBookmarks = ({
+  instanceUrl,
+  token,
+  cursor,
+  limit = 40,
+}: MastodonAccess & { cursor?: string; limit?: number }) =>
+  requestStatusPage(new URL("/api/v1/bookmarks", instanceUrl), token, limit, cursor);
+
+export const mastodonSetBookmark = ({
+  instanceUrl,
+  token,
+  id,
+  bookmarked,
+}: MastodonAccess & { id: string; bookmarked: boolean }) => {
+  const action = bookmarked ? "bookmark" : "unbookmark";
+  const url = new URL(`/api/v1/statuses/${resourceId(id)}/${action}`, instanceUrl);
+  return requestJson(url.href, { method: "POST", headers: authorization(token) });
 };
 
 export const mastodonGetInstance = async ({ instanceUrl }: { instanceUrl: string }) => {

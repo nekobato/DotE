@@ -1,4 +1,6 @@
-import { MastodonChannelName } from "@shared/types/store";
+import type { MastodonChannelName } from "@shared/types/store";
+import type { ApiErrorPayload } from "@shared/types/ipc";
+import type { MastodonAccount } from "@/types/mastodon";
 
 export const mastodonChannelsMap: Record<MastodonChannelName, string> = {
   "mastodon:homeTimeline": "ホーム",
@@ -7,9 +9,25 @@ export const mastodonChannelsMap: Record<MastodonChannelName, string> = {
   "mastodon:hashtag": "ハッシュタグ",
   "mastodon:list": "リスト",
   "mastodon:notifications": "通知",
+  "mastodon:bookmarks": "ブックマーク",
 };
 
 export const mastodonChannels: MastodonChannelName[] = Object.keys(mastodonChannelsMap) as MastodonChannelName[];
+
+export const needsMastodonAccountSettings = (error: ApiErrorPayload) =>
+  error.status === 401 || error.status === 403 || error.code === "MASTODON_ACCOUNT_REQUIRED";
+
+export const mastodonErrorMessage = (error: ApiErrorPayload, action: string) => {
+  if (error.status === 403) return `${action}の権限がありません`;
+  if (needsMastodonAccountSettings(error)) return `${action}にはMastodonアカウントの認証が必要です`;
+  return `${action}できませんでした`;
+};
+
+export const mastodonAccountAddress = (account: MastodonAccount, instanceUrl: string) => {
+  const acct = (account.acct || account.username).replace(/^@/, "");
+  if (acct.includes("@")) return `@${acct}`;
+  return `@${acct}@${new URL(instanceUrl).host}`;
+};
 
 export const parseMastodonText = (text: string | null, emojis: { shortcode: string; url: string }[]): string => {
   return (

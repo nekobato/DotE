@@ -221,6 +221,7 @@ export function useStream() {
         if (!data.timelineId || !data.userId) return;
         if (timelineStore.current?.id !== data.timelineId) return;
         if (timelineStore.currentUser?.id !== data.userId) return;
+        if (timelineStore.current.channel === "mastodon:bookmarks") return;
         timelineStore.addNewPost(data.post);
         if (data.post.reblog) {
           timelineStore.updatePost(data.post.reblog as MastodonToot);
@@ -280,7 +281,7 @@ export function useStream() {
     stopMisskeyHealthCheck();
     misskeyTimelineConnectionStore.reset();
 
-    if (mastodonChannels.includes(current.channel as MastodonChannelName)) {
+    if (current.channel !== "mastodon:bookmarks" && mastodonChannels.includes(current.channel as MastodonChannelName)) {
       if (current.channel === "mastodon:list" && !current.options?.listId) {
         store.$state.errors.push({
           message: `リストの指定がありません。設定でやっていってください`,

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ipcSend } from "@/utils/ipc";
 import { Icon } from "@iconify/vue";
-import { computed, type PropType } from "vue";
+import { computed, inject, ref, shallowRef, watch, type PropType } from "vue";
 import PostAttachments from "./PostAttachments.vue";
 import { MastodonToot } from "@/types/mastodon";
 import { parseMastodonText } from "@/utils/mastodon";
@@ -10,6 +10,10 @@ import { resolvePostCreatedAt } from "@/utils/postDate";
 import { mastodonThreadTarget } from "@/utils/postThread";
 import PostAttachmentsContainer from "./PostAttachmentsContainer.vue";
 import PostActionDropdown from "./PostActionDropdown.vue";
+import MastodonFeedback from "@/components/MastodonDiscovery/MastodonFeedback.vue";
+import { useMastodonStore } from "@/store/mastodon";
+import { mastodonViewActionsKey } from "@/types/mastodon-discovery";
+import type { ApiErrorPayload } from "@shared/types/ipc";
 
 const props = defineProps({
   post: {
@@ -44,8 +48,24 @@ const props = defineProps({
 
 const emit = defineEmits(["refreshPost", "reaction", "favourite", "boost", "reply", "requestDelete"]);
 
+const actions = inject(mastodonViewActionsKey, null);
+const mastodon = actions && useMastodonStore();
+const userId = computed(() => actions?.userId.value);
 const post = computed(() => {
   return props.post.reblog || props.post;
+});
+const localFavourite = shallowRef<Pick<MastodonToot, "favourited" | "favourites_count">>();
+const favourite = computed(() => localFavourite.value ?? post.value);
+const favouriting = ref(false);
+const bookmarkError = shallowRef<ApiErrorPayload>();
+const favouriteError = shallowRef<ApiErrorPayload>();
+const bookmarked = computed(() => Boolean(userId.value && mastodon?.isBookmarked(userId.value, post.value)));
+const bookmarkPending = computed(() =>
+  Boolean(userId.value && mastodon?.isBookmarkPending(userId.value, post.value.id)),
+);
+const bookmarkLabel = computed(() => (bookmarked.value ? "ブックマークを解除" : "ブックマークに追加"));
+watch(post, () => {
+  localFavourite.value = undefined;
 });
 
 const postCreatedAt = computed(() => resolvePostCreatedAt(post.value));
@@ -77,19 +97,47 @@ const postAtttachments = computed(() => {
 });
 
 const toggleFavourite = async () => {
-  emit("favourite", { id: props.post.id, favourited: props.post.favourited });
+  const target = post.value;
+  const payload = { id: target.id, favourited: favourite.value.favourited };
+  if (!mastodon) {
+    emit("favourite", payload);
+    return;
+  }
+  if (favouriting.value) return;
+  favouriting.value = true;
+  favouriteError.value = undefined;
+  try {
+    const result = await mastodon.toggleFavourite(payload);
+    if (target.id !== post.value.id || !result) return;
+    if (result.ok) localFavourite.value = result.data;
+    else favouriteError.value = result.error;
+  } finally {
+    favouriting.value = false;
+  }
+};
+
+const toggleBookmark = async () => {
+  const owner = userId.value;
+  const target = post.value;
+  if (!mastodon || !owner) return;
+  bookmarkError.value = undefined;
+  const result = await mastodon.toggleBookmark(owner, target);
+  if (result && !result.ok && owner === userId.value && target.id === post.value.id) {
+    bookmarkError.value = result.error;
+  }
 };
 
 const refreshPost = () => {
-  emit("refreshPost", props.post.id);
+  emit("refreshPost", { id: post.value.id });
 };
 
 const openPost = () => {
   ipcSend("open-url", { url: new URL(post.value.url).toString() });
 };
 
-const openUserPage = (user: MastodonToot["account"]) => {
-  ipcSend("open-url", { url: user.url });
+const openUserPage = (user: MastodonToot["account"], event: MouseEvent) => {
+  if (actions && user.id && userId.value) actions.openProfile(user, event.currentTarget as HTMLElement);
+  else ipcSend("open-url", { url: user.url });
 };
 
 /**
@@ -123,6 +171,9 @@ const postActions = computed(() => [
         { command: "reply", icon: "mingcute:message-2-line", label: "返信" },
         { command: "boost", icon: "mingcute:repeat-fill", label: "ブースト" },
         ...(props.canDelete ? [{ command: "delete", icon: "mingcute:delete-2-line", label: "削除" }] : []),
+        ...(actions && userId.value && !actions.isOwnAccount(post.value.account)
+          ? [{ command: "report", icon: "mingcute:flag-1-line", label: "通報…" }]
+          : []),
         { command: "refresh", icon: "mingcute:refresh-1-line", label: "更新" },
       ]
     : []),
@@ -146,6 +197,9 @@ const runPostAction = (command: string) => {
     case "refresh":
       refreshPost();
       return;
+    case "report":
+      actions?.openReport({ account: post.value.account, statusId: post.value.id });
+      return;
     case "open":
       openPost();
       return;
@@ -160,24 +214,27 @@ const runPostAction = (command: string) => {
     <div class="post-data-group">
       <div class="toot-content" :class="[postType]">
         <div class="dote-post-info">
-          <span class="username" @click="openUserPage(post.account)">{{
-            post.account.display_name || post.account.username
-          }}</span>
+          <button class="username" type="button" @click="openUserPage(post.account, $event)">
+            {{ post.account.display_name || post.account.username }}
+          </button>
           <div class="renoted-by" v-if="postType === 'reblog'">
             <Icon icon="mingcute:refresh-3-line" />
-            <span class="username origin" @click="openUserPage(props.post.account)">{{
-              props.post.account.display_name
-            }}</span>
+            <button class="username origin" type="button" @click="openUserPage(props.post.account, $event)">
+              {{ props.post.account.display_name || props.post.account.username }}
+            </button>
           </div>
         </div>
         <div class="dote-post-content" :class="[props.lineStyle]">
-          <img
+          <button
             class="dote-avatar"
             :class="{ mini: postType === 'reblog' }"
-            :src="props.post.account.avatar || ''"
-            alt=""
-            @click="openUserPage(post.account)"
-          />
+            type="button"
+            tabindex="-1"
+            :aria-label="(post.account.display_name || post.account.username) + 'のプロフィール'"
+            @click="openUserPage(post.account, $event)"
+          >
+            <img v-if="post.account.avatar" :src="post.account.avatar" alt="" />
+          </button>
           <div class="text-container" :class="[lineStyle]">
             <span class="text" v-safe-html="parseMastodonText(post.content, post.emojis)">{{ post.content }}</span>
           </div>
@@ -190,16 +247,37 @@ const runPostAction = (command: string) => {
     <div class="reactions" v-if="props.showReactions">
       <button
         class="reaction"
-        :class="{
-          reacted: props.post.favourited,
-        }"
+        type="button"
+        :class="{ reacted: favourite.favourited }"
+        :aria-label="favourite.favourited ? 'お気に入りを解除' : 'お気に入りに追加'"
+        :aria-pressed="favourite.favourited"
+        :disabled="favouriting"
         @click="toggleFavourite"
-        :title="`Favourites: ${props.post.favourites_count}`"
+        :title="`Favourites: ${favourite.favourites_count}`"
       >
-        <Icon class="star-icon" icon="mingcute:star-fill" />
-        <span class="count">{{ props.post.favourites_count }}</span>
+        <Icon class="star-icon" icon="mingcute:star-fill" aria-hidden="true" />
+        <span class="count">{{ favourite.favourites_count }}</span>
+      </button>
+      <button
+        v-if="userId && props.showActions"
+        class="bookmark nn-button type-ghost"
+        :class="{ 'is-saved': bookmarked }"
+        type="button"
+        :aria-label="bookmarkLabel"
+        :aria-pressed="bookmarked"
+        :title="bookmarkLabel"
+        :disabled="bookmarkPending"
+        @click="toggleBookmark"
+      >
+        <Icon
+          class="nn-icon size-xsmall"
+          :icon="bookmarked ? 'mingcute:bookmark-fill' : 'mingcute:bookmark-line'"
+          aria-hidden="true"
+        />
       </button>
     </div>
+    <MastodonFeedback v-if="bookmarkError" :error="bookmarkError" action="ブックマークを変更" />
+    <MastodonFeedback v-if="favouriteError" :error="favouriteError" action="お気に入りを変更" />
     <PostActionDropdown
       :actions="postActions"
       :createdAt="postCreatedAt"
@@ -283,6 +361,24 @@ const runPostAction = (command: string) => {
   }
 }
 
+.bookmark.nn-button {
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  color: var(--color-text-body);
+
+  &.is-saved {
+    color: light-dark(var(--color-text-link-active), var(--color-blue));
+  }
+
+  > .nn-icon {
+    width: 16px;
+    height: 16px;
+    color: inherit;
+  }
+}
+
 .toot-content {
   .post-type-mark {
     flex: 0 0 auto;
@@ -294,11 +390,14 @@ const runPostAction = (command: string) => {
     display: flex;
     align-items: center;
     height: 12px;
+    padding: 0;
     color: var(--dote-color-white-t5);
     font-weight: bold;
     font-size: var(--font-size-10);
     line-height: var(--font-size-10);
     white-space: nowrap;
+    background: transparent;
+    border: none;
   }
 
   .username,
@@ -311,10 +410,18 @@ const runPostAction = (command: string) => {
     width: var(--post-avatar-size);
     height: var(--post-avatar-size);
     margin: 0 0 auto 0;
-    object-fit: cover;
+    padding: 0;
     overflow: hidden;
+    background: var(--dote-color-ink-t1);
     border: 1px solid rgba(255, 255, 255, 0.24);
     border-radius: 50%;
+
+    > img {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
     &.mini {
       position: relative;
       top: var(--post-avatar-mini-offset);

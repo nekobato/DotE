@@ -218,3 +218,19 @@ export type MastodonListItem = {
   replies_policy: string;
   exclusive: boolean;
 };
+
+export type MastodonSearchResult = { accounts: MastodonAccount[]; statuses: MastodonToot[] };
+export type MastodonStatusPage = { posts: MastodonToot[]; nextCursor?: string };
+
+export type MastodonRelationship = {
+  id: string;
+  following: boolean;
+  requested: boolean;
+  muting: boolean;
+  blocking: boolean;
+};
+
+export type MastodonReportTarget = {
+  account: MastodonAccount;
+  statusId?: string;
+};
