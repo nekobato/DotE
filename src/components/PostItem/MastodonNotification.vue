@@ -5,11 +5,12 @@ import { parseMastodonText } from "@/utils/mastodon";
 import { vSafeHtml } from "@/utils/safeHtmlDirective";
 import { mastodonThreadTarget } from "@/utils/postThread";
 import { Icon } from "@iconify/vue";
-import { computed, type PropType } from "vue";
+import { computed, inject, type PropType } from "vue";
 import PostAttachments from "./PostAttachments.vue";
 import PostAttachmentsContainer from "./PostAttachmentsContainer.vue";
 import PostActionDropdown from "./PostActionDropdown.vue";
 import ThreadEntryButton from "@/components/PostThread/ThreadEntryButton.vue";
+import { mastodonViewActionsKey } from "@/types/mastodon-discovery";
 
 const props = defineProps({
   type: {
@@ -63,8 +64,13 @@ const openPost = () => {
   props.post && ipcSend("open-url", { url: new URL(props.post.url).toString() });
 };
 
-const openUserPage = (user: MastodonToot["account"]) => {
-  ipcSend("open-url", { url: user.url });
+const mastodonActions = inject(mastodonViewActionsKey, null);
+const openUserPage = (user: MastodonToot["account"], event: MouseEvent) => {
+  if (mastodonActions?.userId.value && user.id) {
+    mastodonActions.openProfile(user, event.currentTarget as HTMLElement);
+  } else {
+    ipcSend("open-url", { url: user.url });
+  }
 };
 
 const postActions = computed(() => [{ command: "open", icon: "mingcute:external-link-line", label: "投稿を開く" }]);
@@ -85,16 +91,16 @@ const runPostAction = (command: string) => {
     <div class="post-data-group">
       <div class="toot-content" :class="[postType]">
         <div class="dote-post-info">
-          <span class="username" v-if="post" @click="openUserPage(post.account)">{{
-            post.account.display_name || post.account.username
-          }}</span>
+          <button class="username" type="button" v-if="post" @click="openUserPage(post.account, $event)">
+            {{ post.account.display_name || post.account.username }}
+          </button>
           <div class="mentioned-by" v-if="props.by">
             <Icon icon="mingcute:left-fill" v-if="props.type === 'mention'" />
             <Icon icon="mingcute:star-fill" v-if="props.type === 'favourite'" />
             <Icon icon="mingcute:user-add-fill" v-if="props.type === 'follow'" />
-            <span class="username origin" @click="openUserPage(props.by)">{{
-              props.by.display_name || props.by.username
-            }}</span>
+            <button class="username origin" type="button" @click="openUserPage(props.by, $event)">
+              {{ props.by.display_name || props.by.username }}
+            </button>
           </div>
         </div>
         <div class="dote-post-content" :class="[lineStyle]">
@@ -103,14 +109,14 @@ const runPostAction = (command: string) => {
             class="dote-avatar"
             :src="props.post?.account.avatar || props.by?.avatar || ''"
             alt=""
-            @click="openUserPage(props.post?.account || props.by)"
+            @click="openUserPage(props.post?.account || props.by, $event)"
           />
           <img
             class="dote-avatar mini"
             :class="{ mini: props.type === 'mention' || props.type === 'favourite' }"
             :src="props.by.avatar || ''"
             alt=""
-            @click="openUserPage(props.by)"
+            @click="openUserPage(props.by, $event)"
             v-if="props.post && props.by"
           />
           <div class="text-container" :class="[lineStyle]" v-if="post">
@@ -164,11 +170,14 @@ const runPostAction = (command: string) => {
     display: flex;
     align-items: center;
     height: 12px;
+    padding: 0;
     color: var(--dote-color-white-t5);
     font-weight: bold;
     font-size: var(--font-size-10);
     line-height: var(--font-size-10);
     white-space: nowrap;
+    background: transparent;
+    border: 0;
 
     & + * {
       margin-left: 4px;

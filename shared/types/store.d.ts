@@ -21,7 +21,8 @@ export type MastodonChannelName =
   | "mastodon:publicTimeline"
   | "mastodon:hashtag"
   | "mastodon:list"
-  | "mastodon:notifications";
+  | "mastodon:notifications"
+  | "mastodon:bookmarks";
 
 export type BlueskyChannelName =
   "bluesky:homeTimeline" | "bluesky:notifications" | "bluesky:customFeed" | "bluesky:search";

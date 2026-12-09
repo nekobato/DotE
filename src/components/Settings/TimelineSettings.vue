@@ -131,7 +131,7 @@ const onDeleteTimeline = async (timeline: Timeline) => {
         </div>
       </div>
     </div>
-    <button class="nn-button size-small add-button" @click="addTimeline">
+    <button class="nn-button size-small add-button" type="button" aria-label="タイムラインを追加" @click="addTimeline">
       <Icon icon="mingcute:add-fill" class="nn-icon" />
     </button>
   </div>

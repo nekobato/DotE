@@ -11,6 +11,7 @@ import { defaultChannelNameFromType } from "@/utils/dote";
 import { useBlueskyStore } from "./bluesky";
 import { useMisskeyStore } from "./misskey";
 import { useMastodonStore } from "./mastodon";
+import { captureTimelineRequest } from "./timelineRequest";
 import { updatePostAcrossTimelines } from "@/utils/updatePostAcrossTimelines";
 import {
   countUnreadNotifications,
@@ -29,6 +30,7 @@ export const useTimelineStore = defineStore("timeline", () => {
   const currentIndex = computed(() => store.$state.timelines.findIndex((timeline) => timeline.available));
   const timelines = computed(() => store.$state.timelines);
   const localPublicationIds = new WeakMap<TimelineStore, Set<string>>();
+  const initialRequests = new WeakMap<TimelineStore, symbol>();
   let lastReadSaveTimer: ReturnType<typeof setTimeout> | undefined;
   const notificationReadTasks = new Map<string, Promise<boolean>>();
   const timelineSaveTasks = new Map<string, Promise<void>>();
@@ -92,7 +94,9 @@ export const useTimelineStore = defineStore("timeline", () => {
     const {
       posts,
       notifications,
+      initialLoadState,
       mastodonNotificationReadId,
+      mastodonBookmarks,
       bluesky,
       pendingNewPosts,
       readmoreLocked,
@@ -456,25 +460,32 @@ export const useTimelineStore = defineStore("timeline", () => {
     return task;
   };
 
-  // missky, mastodon, bluesky
   const fetchInitialPosts = async () => {
-    if (!current.value || !currentUser.value || !currentInstance.value) {
+    const target = current.value;
+    const instance = currentInstance.value;
+    if (!target || !currentUser.value || !instance) {
       throw new Error("ユーザーが見つかりませんでした");
     }
+    const providers = { bluesky: blueskyStore, misskey: misskeyStore, mastodon: mastodonStore };
+    const context = captureTimelineRequest(store, {
+      get current() {
+        return current.value;
+      },
+    });
+    const request = Symbol();
+    initialRequests.set(target, request);
+    const isCurrent = () => context.isCurrent() && initialRequests.get(target) === request;
 
-    const instanceType = currentInstance.value.type;
-    switch (instanceType) {
-      case "bluesky":
-        await blueskyStore.fetchPosts();
-        break;
-      case "misskey":
-        await misskeyStore.fetchPosts();
-        break;
-      case "mastodon":
-        await mastodonStore.fetchPosts();
-        break;
-      default:
-        throw new Error(`未対応のインスタンスタイプ: ${instanceType}`);
+    try {
+      const loaded = await providers[instance.type].fetchPosts();
+      if (loaded !== undefined && isCurrent()) {
+        target.initialLoadState = loaded ? "ready" : "error";
+      }
+    } catch (error) {
+      if (!isCurrent()) return;
+      target.initialLoadState = "error";
+      store.errors.push({ message: `${instance.name}のタイムラインを取得できませんでした` });
+      console.error("Failed to load timeline", error);
     }
   };
 

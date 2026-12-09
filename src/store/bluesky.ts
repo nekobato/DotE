@@ -555,19 +555,20 @@ export const useBlueskyStore = defineStore("bluesky", () => {
     });
     if (!request.isValid() || !isCurrentSession(user.id, session) || markReconnectRequired(user.id, result)) return;
     const data = unwrapApiResult(result, `${timeline.currentInstance?.name}のタイムラインを取得できませんでした`);
-    if (!data) return;
+    if (!data) return false;
     if (timeline.current?.id !== targetId || timeline.current.channel !== targetChannel) return;
 
     if (timeline.current.channel === "bluesky:notifications") {
       if (!("notifications" in data)) return;
       setNotifications(data.notifications);
       setCursor(data.cursor);
-      return;
+      return true;
     }
 
     if (!("feed" in data)) return;
     setPosts(data.feed);
     setCursor(data.cursor);
+    return true;
   };
 
   const fetchOlderPosts = async (channel: ChannelName) => {
@@ -577,9 +578,10 @@ export const useBlueskyStore = defineStore("bluesky", () => {
     const request = captureTimelineRequest(store, timeline);
     if (!user || !session?.did || !request.isCurrent() || timeline.current?.channel !== channel) return;
     if (needsReconnect(user) || reconnectingUserId.value === user.id) return;
+    const cursor = timeline.current.bluesky?.cursor;
+    if (!cursor) return;
     if (isBlueskyDiscoveryChannel(channel)) {
-      const cursor = timeline.current.bluesky?.cursor;
-      if (cursor) await fetchDiscoveryTimeline(timeline.current, cursor);
+      await fetchDiscoveryTimeline(timeline.current, cursor);
       return;
     }
 
@@ -587,7 +589,7 @@ export const useBlueskyStore = defineStore("bluesky", () => {
       method: methodOfChannel[channel],
       did: session.did,
       limit: 20,
-      cursor: timeline.current?.bluesky?.cursor,
+      cursor,
     });
     if (!request.isCurrent() || !isCurrentSession(user.id, session) || markReconnectRequired(user.id, result)) return;
     const data = unwrapApiResult(result, `${timeline.currentInstance?.name}の古いタイムラインを取得できませんでした`);
@@ -596,16 +598,16 @@ export const useBlueskyStore = defineStore("bluesky", () => {
     if (channel === "bluesky:notifications") {
       if (!("notifications" in data)) return;
       pushNotifications(data.notifications);
-      setCursor(data.cursor);
+      setCursor(data.cursor === cursor ? undefined : data.cursor);
       return;
     }
 
     if (!("feed" in data)) return;
     pushPosts(data.feed);
-    setCursor(data.cursor);
+    setCursor(data.cursor === cursor ? undefined : data.cursor);
   };
 
-  const setCursor = (cursor: string) => {
+  const setCursor = (cursor?: string) => {
     const timeline = getTimelineStore();
     if (store.$state.timelines[timeline.currentIndex]) {
       store.$state.timelines[timeline.currentIndex].bluesky = {

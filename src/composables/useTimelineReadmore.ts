@@ -5,6 +5,7 @@ import { computed, ref, watch } from "vue";
 import { captureTimelineRequest } from "@/store/timelineRequest";
 import { methodOfChannel } from "@/store";
 import { useBlueskyStore } from "@/store/bluesky";
+import { useMastodonStore } from "@/store/mastodon";
 import { ChannelName } from "@shared/types/store";
 import type { ApiInvokeResult } from "@shared/types/ipc";
 import { isBlueskyDiscoveryChannel } from "@/utils/bluesky";
@@ -12,6 +13,7 @@ import { isBlueskyDiscoveryChannel } from "@/utils/bluesky";
 export function useTimelineReadmore() {
   const timelineStore = useTimelineStore();
   const blueskyStore = useBlueskyStore();
+  const mastodonStore = useMastodonStore();
   const store = useStore();
 
   const loading = ref(false);
@@ -42,7 +44,10 @@ export function useTimelineReadmore() {
   });
 
   const canReadmore = computed(() => {
-    if (isBlueskyDiscoveryChannel(timelineStore.current?.channel)) {
+    if (timelineStore.current?.channel === "mastodon:bookmarks") {
+      return Boolean(timelineStore.current.mastodonBookmarks?.nextCursor);
+    }
+    if (timelineStore.currentInstance?.type === "bluesky") {
       return Boolean(timelineStore.current?.bluesky?.cursor);
     }
     return (
@@ -108,18 +113,18 @@ export function useTimelineReadmore() {
     if (!request.isCurrent()) return;
     const requestGeneration = ++generation;
     const beforeCount = postsOrNotifications.value.length;
-    const usesReadmoreLock = !isBlueskyDiscoveryChannel(timelineStore.current.channel);
+    const channel = timelineStore.current.channel;
+    const usesReadmoreLock = channel !== "mastodon:bookmarks" && !isBlueskyDiscoveryChannel(channel);
     if (usesReadmoreLock) timelineStore.startReadmore();
     loading.value = true;
 
     try {
-      switch (timelineStore.currentInstance?.type) {
-        case "bluesky":
-          await blueskyStore.fetchOlderPosts(timelineStore.current.channel);
-          break;
-        default:
-          await fetchOlderPosts(timelineStore.current.channel);
-          break;
+      if (channel === "mastodon:bookmarks") {
+        await mastodonStore.fetchBookmarks(true);
+      } else if (timelineStore.currentInstance?.type === "bluesky") {
+        await blueskyStore.fetchOlderPosts(channel);
+      } else {
+        await fetchOlderPosts(channel);
       }
     } catch (error) {
       if (!request.isCurrent() || requestGeneration !== generation) return;

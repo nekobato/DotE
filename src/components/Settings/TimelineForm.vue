@@ -101,6 +101,10 @@ const mastodonStreamOptions: {
     label: "通知",
     value: "mastodon:notifications",
   },
+  {
+    label: "ブックマーク",
+    value: "mastodon:bookmarks",
+  },
 ];
 
 const blueskyStreamOptions: {
@@ -300,7 +304,7 @@ onMounted(() => {
         <span class="label">アカウント</span>
       </div>
       <div class="actions for-select">
-        <ElSelect v-model="props.timeline.userId" size="small" @change="onChangeUser">
+        <ElSelect v-model="props.timeline.userId" size="small" aria-label="アカウント" @change="onChangeUser">
           <ElOption
             v-for="account in accountOptions"
             :key="account.value"
@@ -316,7 +320,7 @@ onMounted(() => {
         <span class="label">チャンネル</span>
       </div>
       <div class="actions for-select">
-        <ElSelect v-model="props.timeline.channel" size="small" @change="onChangeStream">
+        <ElSelect v-model="props.timeline.channel" size="small" aria-label="チャンネル" @change="onChangeStream">
           <ElOption
             v-for="option in streamOptions(timeline)"
             :key="option.value"

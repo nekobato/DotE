@@ -1,15 +1,28 @@
 import { captureTimelineRequest } from "./timelineRequest";
 import { defineStore } from "pinia";
+import { reactive } from "vue";
 import { DotEPost, methodOfChannel, useStore } from ".";
 import { useTimelineStore } from "./timeline";
 import { ipcInvoke } from "@/utils/ipc";
-import { MastodonToot } from "@/types/mastodon";
-import type { ApiInvokeResult } from "@shared/types/ipc";
+import type { MastodonSearchResult, MastodonStatusPage, MastodonToot } from "@/types/mastodon";
+import type { ApiInvokeFailure, ApiInvokeResult } from "@shared/types/ipc";
 import { updatePostAcrossTimelines } from "@/utils/updatePostAcrossTimelines";
 import { removePostAcrossTimelines } from "@/utils/removePostAcrossTimelines";
 
+type MastodonAccess = { instanceUrl: string; token: string };
+type MastodonRequest = { method: `mastodon:${string}` } & Record<string, unknown>;
+type BookmarkChange = { version: number; observedAt: number; post: MastodonToot };
+type BookmarkSession = MastodonAccess & { pending: Set<string>; changes: Map<string, BookmarkChange> };
+
+const accountRequired: ApiInvokeFailure = {
+  ok: false,
+  error: { type: "unknown", code: "MASTODON_ACCOUNT_REQUIRED", message: "Mastodonの認証が必要です" },
+};
+
 export const useMastodonStore = defineStore("mastodon", () => {
   const store = useStore();
+  const bookmarkSessions = reactive(new Map<string, BookmarkSession>());
+  let bookmarkVersion = 0;
   let timelineStore: ReturnType<typeof useTimelineStore>;
 
   // 初期化時に循環参照を避けるため、遅延初期化
@@ -18,6 +31,141 @@ export const useMastodonStore = defineStore("mastodon", () => {
       timelineStore = useTimelineStore();
     }
     return timelineStore;
+  };
+
+  const accessForAccount = (userId: string): MastodonAccess | undefined => {
+    const user = store.users.find((candidate) => candidate.id === userId);
+    const instance = store.instances.find((candidate) => candidate.id === user?.instanceId);
+    if (user?.token && instance?.type === "mastodon") return { token: user.token, instanceUrl: instance.url };
+  };
+
+  const sameAccess = (access?: MastodonAccess, other?: MastodonAccess) =>
+    !!access && !!other && access.instanceUrl === other.instanceUrl && access.token === other.token;
+
+  const bookmarkSession = (userId: string) => {
+    const session = bookmarkSessions.get(userId);
+    return sameAccess(session, accessForAccount(userId)) ? session : undefined;
+  };
+
+  // Preserve local writes against older responses while accepting later reads from Mastodon.
+  const observeBookmarks = (userId: string, posts: MastodonToot[], version: number) => {
+    const changes = bookmarkSession(userId)?.changes;
+    if (!changes?.size || !posts?.length) return;
+    for (const status of posts) {
+      const post = status.reblog ?? status;
+      const change = changes.get(post.id);
+      if (!change || change.observedAt > version || typeof post.bookmarked !== "boolean") continue;
+      changes.set(post.id, { ...change, observedAt: version, post });
+    }
+  };
+
+  const requestForAccount = async <T>(userId: string, params: MastodonRequest): Promise<ApiInvokeResult<T>> => {
+    const access = accessForAccount(userId);
+    if (!access) return accountRequired;
+    const version = ++bookmarkVersion;
+    try {
+      const result: ApiInvokeResult<T> = await ipcInvoke("api", { ...params, ...access });
+      if (result.ok && sameAccess(access, accessForAccount(userId))) {
+        if (params.method === "mastodon:search") {
+          observeBookmarks(userId, (result.data as MastodonSearchResult).statuses, version);
+        } else if (params.method === "mastodon:getAccountStatuses") {
+          observeBookmarks(userId, (result.data as MastodonStatusPage).posts, version);
+        }
+      }
+      return result;
+    } catch {
+      return { ok: false, error: { type: "network", message: "Mastodonへ接続できませんでした" } };
+    }
+  };
+
+  const isBookmarkPending = (userId: string, postId: string) => bookmarkSession(userId)?.pending.has(postId) ?? false;
+
+  const isBookmarked = (userId: string, post: MastodonToot) =>
+    bookmarkSession(userId)?.changes.get(post.id)?.post.bookmarked ?? Boolean(post.bookmarked);
+
+  const toggleBookmark = async (userId: string, post: MastodonToot) => {
+    const access = accessForAccount(userId);
+    if (!access) return accountRequired;
+    if (!bookmarkSession(userId)) {
+      bookmarkSessions.set(userId, { ...access, pending: new Set(), changes: new Map() });
+    }
+    const session = bookmarkSessions.get(userId)!;
+    if (session.pending.has(post.id)) return;
+    const bookmarked = !isBookmarked(userId, post);
+    session.pending.add(post.id);
+    try {
+      const result = await requestForAccount<MastodonToot>(userId, {
+        method: "mastodon:setBookmark",
+        id: post.id,
+        bookmarked,
+      });
+      if (session !== bookmarkSession(userId)) return;
+      if (result.ok) {
+        const updated = { ...post, ...result.data, bookmarked };
+        const version = ++bookmarkVersion;
+        session.changes.set(post.id, { version, observedAt: version, post: updated });
+        updatePostAcrossTimelines(store.timelines, updated, userId);
+        for (const timeline of store.timelines) {
+          if (timeline.userId !== userId || timeline.channel !== "mastodon:bookmarks") continue;
+          const remaining = timeline.posts.filter(({ id }) => id !== post.id);
+          timeline.posts = bookmarked ? [updated, ...remaining] : remaining;
+        }
+      }
+      return result;
+    } finally {
+      session.pending.delete(post.id);
+    }
+  };
+
+  const fetchBookmarks = async (older = false) => {
+    const timeline = getTimelineStore();
+    const target = timeline.current;
+    if (target?.channel !== "mastodon:bookmarks") return;
+    if (older && (!target.mastodonBookmarks?.nextCursor || target.mastodonBookmarks.loading)) return;
+    if (!older) target.mastodonBookmarks = { loaded: false, loading: false };
+
+    const state = target.mastodonBookmarks!;
+    const cursor = older ? state.nextCursor : undefined;
+    const request = captureTimelineRequest(store, timeline);
+    const version = ++bookmarkVersion;
+    state.loading = true;
+    state.error = undefined;
+    try {
+      const result = await requestForAccount<MastodonStatusPage>(target.userId, {
+        method: "mastodon:getBookmarks",
+        cursor,
+        limit: Math.max(1, Math.min(40, store.settings.maxPostCount)),
+      });
+      if (!request.isCurrent() || target.mastodonBookmarks !== state) return;
+      state.loaded = true;
+      if (!result.ok) {
+        state.error = result.error;
+        return;
+      }
+
+      const changes = bookmarkSession(target.userId)?.changes;
+      const posts = result.data.posts
+        .filter((post) => {
+          const change = changes?.get(post.id);
+          return !change || change.observedAt <= version || change.post.bookmarked;
+        })
+        .map((post) => ({ ...post, bookmarked: true }));
+      observeBookmarks(target.userId, posts, version);
+
+      if (older) {
+        timeline.addMorePosts(posts);
+      } else {
+        const recent = [...(changes?.values() ?? [])]
+          .filter((change) => change.version > version && change.post.bookmarked)
+          .sort((a, b) => b.version - a.version)
+          .map(({ post }) => post);
+        const recentIds = new Set(recent.map(({ id }) => id));
+        timeline.setPosts([...recent, ...posts.filter(({ id }) => !recentIds.has(id))]);
+      }
+      state.nextCursor = result.data.nextCursor !== cursor ? result.data.nextCursor : undefined;
+    } finally {
+      state.loading = false;
+    }
   };
 
   const reportApiError = (result: ApiInvokeResult<unknown>, message: string) => {
@@ -50,30 +198,17 @@ export const useMastodonStore = defineStore("mastodon", () => {
 
   const toggleFavourite = async ({ id, favourited }: { id: string; favourited: boolean }) => {
     const timeline = getTimelineStore();
-    if (timeline.currentUser) {
-      const result = await ipcInvoke("api", {
-        method: favourited ? "mastodon:unFavourite" : "mastodon:favourite",
-        instanceUrl: timeline.currentInstance?.url,
-        token: timeline.currentUser.token,
-        id: id,
-      });
-      if (!result.ok) {
-        reportApiError(result, `${id}の${favourited ? "お気に入り解除" : "お気に入り"}失敗`);
-        return;
-      }
-      const toot = store.$state.timelines[timeline.currentIndex].posts.find(
-        (post: DotEPost) => post.id === id,
-      ) as MastodonToot;
-      if (favourited) {
-        toot.favourited = false;
-        toot.favourites_count -= 1;
-      } else {
-        toot.favourited = true;
-        toot.favourites_count += 1;
-      }
-    } else {
-      throw new Error("user not found");
+    const userId = timeline.currentUser?.id;
+    if (!userId) return;
+    const access = accessForAccount(userId);
+    const result = await requestForAccount<MastodonToot>(userId, {
+      method: favourited ? "mastodon:unFavourite" : "mastodon:favourite",
+      id,
+    });
+    if (result.ok && sameAccess(access, accessForAccount(userId))) {
+      updatePostAcrossTimelines(store.timelines, result.data, userId);
     }
+    return result;
   };
 
   /**
@@ -167,6 +302,8 @@ export const useMastodonStore = defineStore("mastodon", () => {
       throw new Error("ユーザーが見つかりませんでした");
     }
     const target = timeline.current;
+    if (target.channel === "mastodon:bookmarks") return fetchBookmarks();
+    const version = ++bookmarkVersion;
     const instance = timeline.currentInstance;
     const user = timeline.currentUser;
     const [result, markerResult] = await Promise.all([
@@ -190,7 +327,7 @@ export const useMastodonStore = defineStore("mastodon", () => {
 
     if (!request.isValid()) return;
     const data = unwrapApiResult(result, `${instance.name}のタイムラインを取得できませんでした`);
-    if (!data) return;
+    if (!Array.isArray(data)) return false;
 
     if (target.channel === "mastodon:notifications") {
       if (markerResult) {
@@ -199,13 +336,17 @@ export const useMastodonStore = defineStore("mastodon", () => {
       }
       timeline.setNotifications(data, target.id);
     } else if (timeline.current?.id === target.id) {
+      observeBookmarks(user.id, data, version);
       timeline.setPosts(data);
     }
+    return true;
   };
 
   const fetchDiffPosts = async () => {
     const timeline = getTimelineStore();
+    if (timeline.current?.channel === "mastodon:bookmarks") return;
     const request = captureTimelineRequest(store, timeline);
+    const version = ++bookmarkVersion;
     if (store.timelines[timeline.currentIndex]?.posts?.length === 0) return;
     if (timeline.current && timeline.currentUser && timeline.currentInstance) {
       try {
@@ -225,6 +366,7 @@ export const useMastodonStore = defineStore("mastodon", () => {
           `${timeline.currentInstance?.name}の追加タイムラインを取得できませんでした`,
         );
         if (!Array.isArray(data) || data.length === 0) return;
+        observeBookmarks(timeline.currentUser.id, data, version);
         timeline.mergeFetchedPosts(data);
       } catch (e) {
         if (!request.isCurrent()) return;
@@ -238,6 +380,11 @@ export const useMastodonStore = defineStore("mastodon", () => {
   };
 
   return {
+    requestForAccount,
+    isBookmarked,
+    isBookmarkPending,
+    toggleBookmark,
+    fetchBookmarks,
     getList,
     toggleFavourite,
     toggleReblog,

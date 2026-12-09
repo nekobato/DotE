@@ -5,6 +5,7 @@ import type { InstanceStore, Settings, Timeline, User } from "@shared/types/stor
 import { defineStore } from "pinia";
 import { useInstanceStore } from "./instance";
 import type { BlueskyFeedPost, BlueskyNotification } from "@/types/bluesky";
+import type { ApiErrorPayload } from "@shared/types/ipc";
 
 export const methodOfChannel = {
   "misskey:homeTimeline": "misskey:getTimelineHome",
@@ -23,6 +24,7 @@ export const methodOfChannel = {
   "mastodon:hashtag": "mastodon:getTimelineHashtag",
   "mastodon:list": "mastodon:getTimelineList",
   "mastodon:notifications": "mastodon:getNotifications",
+  "mastodon:bookmarks": "mastodon:getBookmarks",
   "bluesky:homeTimeline": "bluesky:getTimeline",
   "bluesky:notifications": "bluesky:getNotifications",
   "bluesky:customFeed": "bluesky:getCustomFeed",
@@ -34,7 +36,14 @@ export type DotEPost = MisskeyNote | MastodonToot | BlueskyFeedPost;
 export type TimelineStore = Timeline & {
   posts: DotEPost[];
   notifications: MisskeyEntities.Notification[] | MastodonNotification[] | BlueskyNotification[];
+  initialLoadState?: "ready" | "error";
   mastodonNotificationReadId?: string;
+  mastodonBookmarks?: {
+    loaded: boolean;
+    loading: boolean;
+    nextCursor?: string;
+    error?: ApiErrorPayload;
+  };
   bluesky?: {
     cursor?: string;
     discoveryLoaded?: boolean;

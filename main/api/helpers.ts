@@ -51,7 +51,7 @@ const requestJsonInternal = async <T>(
   url: string,
   init: Parameters<typeof fetch>[1] | undefined,
   options: RequestJsonOptions,
-): Promise<T> => {
+): Promise<{ data: T; headers: Response["headers"] }> => {
   let response: Response;
   try {
     response = await fetch(url, init);
@@ -69,7 +69,7 @@ const requestJsonInternal = async <T>(
   const contentType = response.headers.get("content-type") ?? "";
 
   if (isSuccess && options.allowEmpty && (status === 204 || status === 205)) {
-    return undefined as T;
+    return { data: undefined as T, headers: response.headers };
   }
 
   const bodySnapshot = await readBodyIfNeeded(response, !isSuccess);
@@ -97,7 +97,7 @@ const requestJsonInternal = async <T>(
   }
 
   try {
-    return await response.json();
+    return { data: await response.json(), headers: response.headers };
   } catch (error) {
     throw new ApiError("Failed to parse JSON response", {
       type: "parse",
@@ -114,14 +114,17 @@ const requestJsonInternal = async <T>(
  * JSON 応答を要求する共通リクエスト関数です。
  */
 export const requestJson = async <T>(url: string, init?: Parameters<typeof fetch>[1]): Promise<T> => {
-  return requestJsonInternal(url, init, { allowEmpty: false });
+  return (await requestJsonWithHeaders<T>(url, init)).data;
 };
+
+export const requestJsonWithHeaders = <T>(url: string, init?: Parameters<typeof fetch>[1]) =>
+  requestJsonInternal<T>(url, init, { allowEmpty: false });
 
 /**
  * 204/205 の空응答を許容する JSON リクエストです。
  */
 export const requestJsonAllowEmpty = async <T>(url: string, init?: Parameters<typeof fetch>[1]): Promise<T> => {
-  return requestJsonInternal(url, init, { allowEmpty: true });
+  return (await requestJsonInternal<T>(url, init, { allowEmpty: true })).data;
 };
 
 export type { ApiErrorPayload };
@@ -220,17 +223,13 @@ export const requestFormData = async <T>(
     method?: string;
   },
 ): Promise<T> => {
-  return requestJsonInternal(
-    url,
-    {
-      method: options.method ?? "POST",
-      headers: {
-        ...(options.headers ?? {}),
-        "content-type": options.contentType,
-        "content-length": options.body.length.toString(),
-      },
-      body: options.body,
+  return requestJson(url, {
+    method: options.method ?? "POST",
+    headers: {
+      ...(options.headers ?? {}),
+      "content-type": options.contentType,
+      "content-length": options.body.length.toString(),
     },
-    { allowEmpty: false },
-  );
+    body: options.body,
+  });
 };

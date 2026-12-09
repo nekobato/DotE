@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
-import type { MastodonNotification } from "@/types/mastodon";
+import type { MastodonNotification, MastodonToot } from "@/types/mastodon";
 import type { InstanceStore } from "@shared/types/store";
 import { useNotificationReadSync } from "@/composables/useNotificationReadSync";
 import { useStore, type TimelineStore } from ".";
@@ -132,5 +132,113 @@ describe("Mastodon server notification read state", () => {
     expect(root.timelines[0].mastodonNotificationReadId).toBe("10");
     expect(timeline.current?.notifications).toEqual([]);
     expect(timeline.current?.mastodonNotificationReadId).toBeUndefined();
+  });
+});
+
+const toot = (id: string, bookmarked = false): MastodonToot =>
+  ({ id, bookmarked, favourites_count: 0, reblogs_count: 0, reblogged: false }) as MastodonToot;
+
+describe("Mastodon bookmark timelines", () => {
+  it("starts and continues the timeline using the server's bookmark cursor", async () => {
+    const { root, mastodon } = setup();
+    const target = root.timelines[0];
+    target.channel = "mastodon:bookmarks";
+    invoke
+      .mockResolvedValueOnce({ ok: true, data: { posts: [toot("100")], nextCursor: "9000" } })
+      .mockResolvedValueOnce({ ok: true, data: { posts: [toot("100"), toot("90")] } });
+
+    await mastodon.fetchPosts();
+    expect(target.posts).toEqual([toot("100", true)]);
+    expect(target.mastodonBookmarks?.nextCursor).toBe("9000");
+
+    await mastodon.fetchBookmarks(true);
+    expect(invoke.mock.calls[1][1]).toMatchObject({ method: "mastodon:getBookmarks", cursor: "9000" });
+    expect(target.posts).toEqual([toot("100", true), toot("90", true)]);
+    expect(target.mastodonBookmarks?.nextCursor).toBeUndefined();
+  });
+
+  it("uses the chosen account and synchronizes direct posts, boosts and its bookmark timelines", async () => {
+    const { root, mastodon } = setup();
+    const current = root.timelines[0];
+    current.channel = "mastodon:homeTimeline";
+    const saved = toot("100");
+    current.posts = [saved, { ...toot("200"), reblog: saved }];
+    root.users.push({ ...root.users[0], id: "another", token: "another-test" });
+    root.timelines.push(
+      { ...current, id: "bookmarks", channel: "mastodon:bookmarks", available: false, posts: [] },
+      {
+        ...current,
+        id: "another-bookmarks",
+        userId: "another",
+        channel: "mastodon:bookmarks",
+        available: false,
+        posts: [],
+      },
+    );
+    invoke.mockResolvedValueOnce({ ok: true, data: toot("100", true) });
+
+    await mastodon.toggleBookmark("user", saved);
+
+    expect(invoke.mock.calls[0][1]).toMatchObject({
+      method: "mastodon:setBookmark",
+      id: "100",
+      bookmarked: true,
+      token: "test",
+    });
+    expect(current.posts).toEqual([toot("100", true), { ...toot("200"), reblog: toot("100", true) }]);
+    expect(root.timelines[1].posts).toEqual([toot("100", true)]);
+    expect(root.timelines[2].posts).toEqual([]);
+    expect(mastodon.isBookmarked("another", saved)).toBe(false);
+  });
+
+  it("does not reintroduce a bookmark removed while another page is loading", async () => {
+    const { root, mastodon } = setup();
+    const target = root.timelines[0];
+    target.channel = "mastodon:bookmarks";
+    invoke.mockResolvedValueOnce({ ok: true, data: { posts: [toot("100", true)], nextCursor: "9000" } });
+    await mastodon.fetchBookmarks();
+
+    let reply!: (value: unknown) => void;
+    invoke
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            reply = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({ ok: true, data: toot("100") });
+    const page = mastodon.fetchBookmarks(true);
+    await mastodon.toggleBookmark("user", toot("100", true));
+    reply({ ok: true, data: { posts: [toot("100", true), toot("90", true)] } });
+    await page;
+
+    expect(target.posts).toEqual([toot("90", true)]);
+    expect(mastodon.isBookmarked("user", toot("100", true))).toBe(false);
+  });
+
+  it("retains the bookmark and the reason when the API denies an update", async () => {
+    const { root, mastodon } = setup();
+    const target = root.timelines[0];
+    target.channel = "mastodon:bookmarks";
+    target.posts = [toot("100", true)];
+    const failure = { ok: false, error: { type: "http", status: 403, message: "Forbidden" } };
+    invoke.mockResolvedValueOnce(failure);
+
+    await expect(mastodon.toggleBookmark("user", toot("100", true))).resolves.toEqual(failure);
+    expect(target.posts).toEqual([toot("100", true)]);
+    expect(mastodon.isBookmarkPending("user", "100")).toBe(false);
+  });
+
+  it("accepts a newer server read after the same bookmark was changed in another client", async () => {
+    const { root, mastodon } = setup();
+    root.timelines[0].channel = "mastodon:homeTimeline";
+    const post = toot("100");
+    invoke.mockResolvedValueOnce({ ok: true, data: toot("100", true) });
+    await mastodon.toggleBookmark("user", post);
+    expect(mastodon.isBookmarked("user", post)).toBe(true);
+
+    invoke.mockResolvedValueOnce({ ok: true, data: [post] });
+    await mastodon.fetchPosts();
+    expect(mastodon.isBookmarked("user", post)).toBe(false);
   });
 });

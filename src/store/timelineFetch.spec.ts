@@ -12,7 +12,7 @@ beforeEach(() => {
   invoke.mockReset().mockResolvedValue({ ok: true, data: {} });
 });
 
-function setup(type: InstanceType, sourceIsNotifications: boolean) {
+function setup(type: InstanceType, sourceIsNotifications: boolean, { switchWhileLoading = true } = {}) {
   const root = useStore();
   root.instances = [{ id: "instance", type, url: "https://example.test", name: "test" }] as InstanceStore[];
   root.users = [
@@ -67,8 +67,10 @@ function setup(type: InstanceType, sourceIsNotifications: boolean) {
   );
   const timeline = useTimelineStore();
   const pending = timeline.fetchInitialPosts();
-  root.timelines[0].available = false;
-  root.timelines[1].available = true;
+  if (switchWhileLoading) {
+    root.timelines[0].available = false;
+    root.timelines[1].available = true;
+  }
   return { root, pending, resolve };
 }
 
@@ -82,6 +84,7 @@ describe("timeline fetch isolation", () => {
       expect(root.timelines[1].notifications).toEqual([]);
       expect(root.timelines[1].posts).toEqual([]);
       expect(root.timelines[1].bluesky?.cursor).toBeUndefined();
+      expect(root.timelines[1].initialLoadState).toBeUndefined();
     },
   );
 
@@ -97,8 +100,45 @@ describe("timeline fetch isolation", () => {
       await pending;
       expect(root.timelines[1].notifications).toEqual([]);
       expect(root.timelines[1].bluesky?.cursor).toBeUndefined();
+      expect(root.timelines[1].initialLoadState).toBeUndefined();
     },
   );
+});
+
+describe("initial empty timeline responses", () => {
+  it.each([
+    ["misskey", false],
+    ["mastodon", false],
+    ["bluesky", false],
+    ["misskey", true],
+    ["mastodon", true],
+    ["bluesky", true],
+  ] as const)("marks an empty %s response ready (notifications: %s)", async (type, notifications) => {
+    const { root, pending, resolve } = setup(type, notifications, { switchWhileLoading: false });
+    const target = root.timelines[0];
+    expect(target.initialLoadState).toBeUndefined();
+
+    const data = type === "bluesky" ? { [notifications ? "notifications" : "feed"]: [] } : [];
+    resolve({ ok: true, data });
+    await pending;
+
+    expect(target.initialLoadState).toBe("ready");
+    expect(target.posts).toEqual([]);
+    expect(target.notifications).toEqual([]);
+  });
+
+  it("does not mark a failed timeline ready", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { root, pending, resolve } = setup("mastodon", false, { switchWhileLoading: false });
+      resolve({ ok: false, error: { message: "offline" } });
+      await pending;
+      expect(root.timelines[0].initialLoadState).toBe("error");
+      expect(root.errors).toHaveLength(1);
+    } finally {
+      log.mockRestore();
+    }
+  });
 });
 
 it("reads the confirmed Bluesky post independently of the composer and leaves creation untouched", async () => {
