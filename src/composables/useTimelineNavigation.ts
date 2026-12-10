@@ -1,6 +1,10 @@
 import { computed, nextTick, provide, shallowRef, type Ref } from "vue";
 import { openPostThreadKey, type ThreadTarget } from "@/types/post-thread";
-import { openBlueskyAuthorKey, type BlueskyDiscoveryDestination } from "@/types/bluesky-discovery";
+import {
+  openBlueskyAuthorKey,
+  openBlueskyProfileKey,
+  type BlueskyDiscoveryDestination,
+} from "@/types/bluesky-discovery";
 import type { MastodonDiscoveryDestination } from "@/types/mastodon-discovery";
 
 export type TimelineDestination =
@@ -59,15 +63,18 @@ const restoreScroll = (position?: ScrollPosition) => {
 const viewTitle: Record<TimelineDestination["kind"], string> = {
   thread: "会話",
   author: "投稿者フィード",
+  blueskyProfile: "プロフィール",
   search: "投稿検索",
   addFeed: "フィードを追加",
   mastodonSearch: "Mastodon検索",
   mastodonProfile: "プロフィール",
 };
 
+/** Detect repeated activation of the view already at the top of the navigation stack. */
 const sameDestination = (a: TimelineDestination, b: TimelineDestination) => {
   if (a.kind === "thread" && b.kind === "thread") return a.target.id === b.target.id;
   if (a.kind === "author" && b.kind === "author") return a.author.did === b.author.did;
+  if (a.kind === "blueskyProfile" && b.kind === "blueskyProfile") return a.actor.did === b.actor.did;
   if (a.kind === "mastodonProfile" && b.kind === "mastodonProfile") return a.account.id === b.account.id;
   return a.kind === b.kind;
 };
@@ -99,6 +106,9 @@ export const useTimelineNavigation = (
     if (target.id) open({ kind: "thread", target }, trigger);
   });
   provide(openBlueskyAuthorKey, (author, trigger) => open({ kind: "author", author }, trigger));
+  provide(openBlueskyProfileKey, (actor, trigger) => {
+    if (actor.did) open({ kind: "blueskyProfile", actor }, trigger);
+  });
 
   const back = async () => {
     const frame = currentView.value;

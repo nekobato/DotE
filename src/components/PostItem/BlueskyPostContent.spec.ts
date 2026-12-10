@@ -41,7 +41,8 @@ describe("Bluesky untrusted text rendering", () => {
 
   it.each(["displayName", "handle"])("escapes the origin author's %s", async (field) => {
     const html = await renderContent({ type: "repost", record, originAuthor: { ...author, [field]: payload } });
-    expect(html.split(escaped)).toHaveLength(3);
+    expect(html.split(escaped)).toHaveLength(4);
+    expect(html).toContain(`aria-label="${escaped}のプロフィール"`);
     expect(html).not.toContain("<img src=x");
   });
 

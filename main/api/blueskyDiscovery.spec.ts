@@ -1,22 +1,38 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { blueskyGetAuthorFeed, blueskyGetSavedFeeds, blueskyResolveFeed, blueskySearchPosts } from "./bluesky";
+import {
+  blueskyGetAuthorFeed,
+  blueskyGetProfile,
+  blueskyGetSavedFeeds,
+  blueskyResolveFeed,
+  blueskySearchPosts,
+} from "./bluesky";
 
-const { restore, resolveHandle, getPreferences, getFeedGenerator, getFeedGenerators, getAuthorFeed, searchPosts } =
-  vi.hoisted(() => ({
-    restore: vi.fn(),
-    resolveHandle: vi.fn(),
-    getPreferences: vi.fn(),
-    getFeedGenerator: vi.fn(),
-    getFeedGenerators: vi.fn(),
-    getAuthorFeed: vi.fn(),
-    searchPosts: vi.fn(),
-  }));
+const {
+  restore,
+  resolveHandle,
+  getPreferences,
+  getFeedGenerator,
+  getFeedGenerators,
+  getAuthorFeed,
+  getProfile,
+  searchPosts,
+} = vi.hoisted(() => ({
+  restore: vi.fn(),
+  resolveHandle: vi.fn(),
+  getPreferences: vi.fn(),
+  getFeedGenerator: vi.fn(),
+  getFeedGenerators: vi.fn(),
+  getAuthorFeed: vi.fn(),
+  getProfile: vi.fn(),
+  searchPosts: vi.fn(),
+}));
 
 vi.mock("../oauth/client", () => ({ getBlueskyOAuthClient: async () => ({ restore }) }));
 vi.mock("../oauth/agent", () => ({
   createBlueskyAgent: () => ({
     resolveHandle,
     getAuthorFeed,
+    getProfile,
     app: { bsky: { actor: { getPreferences }, feed: { getFeedGenerator, getFeedGenerators, searchPosts } } },
   }),
 }));
@@ -90,6 +106,16 @@ describe("Bluesky feed registration", () => {
 });
 
 describe("Bluesky discovery reads", () => {
+  it.each([undefined, "did:plc:creator"])("reads profile %s with the viewer's session", async (actor) => {
+    const requestedDid = actor ?? did;
+    const profile = { did: requestedDid, handle: "profile.example", postsCount: 0 };
+    getProfile.mockResolvedValue({ data: profile });
+
+    await expect(blueskyGetProfile({ did, ...(actor ? { actor } : {}) })).resolves.toEqual(profile);
+    expect(restore).toHaveBeenCalledWith(did, "auto");
+    expect(getProfile).toHaveBeenCalledWith({ actor: requestedDid });
+  });
+
   it("loads the target author's own posts and replies through the viewer's session", async () => {
     getAuthorFeed.mockResolvedValue({ data: { feed: [], cursor: "next" } });
     await expect(

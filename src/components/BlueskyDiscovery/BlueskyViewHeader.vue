@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { Icon } from "@iconify/vue";
 import { onMounted, useTemplateRef } from "vue";
 
 const {
@@ -29,7 +28,7 @@ onMounted(() => {
       :aria-label="backLabel + 'に戻る'"
       @click="emit('back')"
     >
-      <Icon icon="mingcute:left-line" class="nn-icon size-xsmall" aria-hidden="true" />
+      <span class="back-icon" aria-hidden="true" />
     </button>
     <h1 :title="title">{{ title }}</h1>
   </header>
@@ -48,11 +47,14 @@ button {
   justify-content: center;
   min-height: 28px;
   padding: 0;
+}
 
-  > .nn-icon {
-    width: 16px;
-    height: 16px;
-  }
+.back-icon {
+  width: 8px;
+  height: 8px;
+  border-top: 2px solid currentColor;
+  border-left: 2px solid currentColor;
+  transform: rotate(-45deg);
 }
 
 h1 {

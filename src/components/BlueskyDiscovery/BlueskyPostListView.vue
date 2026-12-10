@@ -11,6 +11,7 @@ import { uniqueBlueskyFeedItems } from "@/utils/bluesky";
 import BlueskyPost from "@/components/PostItem/BlueskyPost.vue";
 import PostList from "@/components/PostList.vue";
 import TimelineEmptyState from "@/components/common/TimelineEmptyState.vue";
+import BlueskyProfileSummary from "./BlueskyProfileSummary.vue";
 import BlueskyViewHeader from "./BlueskyViewHeader.vue";
 
 const { destination, backLabel, userId, instanceUrl, canDelete } = defineProps<{
@@ -51,7 +52,11 @@ let requestId = 0;
 const unregister = bluesky.registerPostList(userId, posts);
 
 const isSearch = computed(() => destination.kind === "search");
-const title = computed(() => (destination.kind === "author" ? `${destination.author.name}の投稿` : "投稿検索"));
+const title = computed(() => {
+  if (destination.kind === "blueskyProfile") return "プロフィール";
+  if (destination.kind === "author") return destination.author.name + "の投稿";
+  return "投稿検索";
+});
 const canSave = computed(
   () =>
     loaded.value &&
@@ -146,11 +151,13 @@ const onEscape = (event: KeyboardEvent) => {
 };
 
 onMounted(() => {
-  if (destination.kind === "author") {
-    void load({ method: "bluesky:getAuthorFeed", actor: destination.author.did });
-  } else {
+  if (destination.kind === "search") {
     searchInput.value?.focus({ preventScroll: true });
+    return;
   }
+
+  const actor = destination.kind === "blueskyProfile" ? destination.actor : destination.author;
+  void load({ method: "bluesky:getAuthorFeed", actor: actor.did });
 });
 onBeforeUnmount(() => {
   requestId++;
@@ -206,11 +213,17 @@ onBeforeUnmount(() => {
     <div
       ref="scroll"
       class="results"
-      :class="{ 'is-empty': loaded && !loading && !failed && !posts.length && !cursor }"
+      :class="{
+        'is-empty': destination.kind !== 'blueskyProfile' && loaded && !loading && !failed && !posts.length && !cursor,
+      }"
       data-view-scroll
-      :aria-busy="loading"
     >
-      <PostList v-if="posts.length">
+      <BlueskyProfileSummary
+        v-if="destination.kind === 'blueskyProfile'"
+        :actor="destination.actor"
+        :user-id="userId"
+      />
+      <PostList v-if="posts.length" :aria-busy="loading">
         <BlueskyPost
           v-for="post in posts"
           :key="post.id"
