@@ -158,9 +158,10 @@ const restoreBlobRef = (value: unknown): BlobRef => {
   return toTypedBlobRef(blobRef, size);
 };
 
-export const blueskyGetProfile = async ({ did }: { did: string }) => {
+/** Read an actor's profile using the viewing account's authenticated session. */
+export const blueskyGetProfile = async ({ did, actor = did }: { did: string; actor?: string }) => {
   return withAgent(did, async (agent) => {
-    const res = await agent.getProfile({ actor: did });
+    const res = await agent.getProfile({ actor });
     return res.data;
   });
 };

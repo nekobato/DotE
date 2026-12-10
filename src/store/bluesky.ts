@@ -3,7 +3,7 @@ import { defineStore } from "pinia";
 import { methodOfChannel, useStore, type TimelineStore } from ".";
 import { useTimelineStore } from "./timeline";
 import { ipcInvoke } from "@/utils/ipc";
-import type { AppBskyFeedDefs, AppBskyNotificationListNotifications } from "@atproto/api";
+import type { AppBskyActorDefs, AppBskyFeedDefs, AppBskyNotificationListNotifications } from "@atproto/api";
 import type { ChannelName } from "@shared/types/store";
 import { reactive, ref, type Ref } from "vue";
 import type { User } from "@shared/types/store";
@@ -174,6 +174,10 @@ export const useBlueskyStore = defineStore("bluesky", () => {
       return { ok: false, error: { type: "network", message: "Blueskyに接続できませんでした" } };
     }
   };
+
+  /** Fetch profile details for an actor in the viewing account's session. */
+  const fetchProfile = (userId: string, actor: string) =>
+    requestForAccount<AppBskyActorDefs.ProfileViewDetailed>(userId, { method: "bluesky:getProfile", actor });
 
   const fetchPostPage = (userId: string, query: BlueskyPostQuery, cursor?: string, limit = 30) =>
     requestForAccount<BlueskyPostPage>(userId, { ...query, cursor, limit });
@@ -852,6 +856,7 @@ export const useBlueskyStore = defineStore("bluesky", () => {
     reconnectingUserId,
     getSavedFeeds,
     resolveFeed,
+    fetchProfile,
     fetchPostPage,
     saveDiscoveryTimeline,
     registerPostList,

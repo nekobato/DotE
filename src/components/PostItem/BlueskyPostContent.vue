@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { BlueskyPostType } from "@/types/bluesky";
+import { openBlueskyProfileKey } from "@/types/bluesky-discovery";
 import { ipcSend } from "@/utils/ipc";
 import { resolveBlueskyProfileUrl } from "@/utils/blueskyWebUrl";
 import { AppBskyEmbedRecord, AppBskyFeedDefs, AppBskyFeedPost } from "@atproto/api";
 import { Icon } from "@iconify/vue";
-import { computed, type PropType } from "vue";
+import { computed, inject, type PropType } from "vue";
 
 const props = defineProps({
   type: {
@@ -54,42 +55,52 @@ const text = computed(() => {
   return "";
 });
 
-const openUserPage = () => {
-  ipcSend("open-url", {
-    url: resolveBlueskyProfileUrl(props.author.did),
-  });
-};
+const openProfile = inject(openBlueskyProfileKey, null);
 
-const openOriginPage = () => {
-  if (!props.originAuthor) return;
-  ipcSend("open-url", {
-    url: resolveBlueskyProfileUrl(props.originAuthor.did),
-  });
+/** Open the selected author's profile in the timeline or from a standalone post window. */
+const openUserPage = (event: MouseEvent, actor: typeof props.author) => {
+  const trigger = event.currentTarget as HTMLButtonElement;
+  if (openProfile) {
+    openProfile(actor, trigger);
+    return;
+  }
+  ipcSend("open-url", { url: resolveBlueskyProfileUrl(actor.did) });
 };
 </script>
 
 <template>
   <div class="post-content" :class="[props.type]">
     <div class="dote-post-info">
-      <span class="username" @click="openUserPage">{{ props.author.displayName || props.author.handle }}</span>
+      <button class="username profile-trigger" type="button" @click="openUserPage($event, author)">
+        {{ author.displayName || author.handle }}
+      </button>
       <div class="acted-by" v-if="originAuthor">
         <Icon icon="mingcute:refresh-3-line" v-if="props.type === 'repost' || props.type === 'reposted'" />
         <Icon icon="mingcute:left-fill" v-if="props.type === 'reply'" />
-        <span class="username origin" v-if="originAuthor" @click="openOriginPage">{{
-          originAuthor.displayName || originAuthor.handle
-        }}</span>
+        <button class="username profile-trigger" type="button" @click="openUserPage($event, originAuthor)">
+          {{ originAuthor.displayName || originAuthor.handle }}
+        </button>
       </div>
     </div>
     <div class="dote-post-content" :class="[props.lineStyle]">
-      <img class="dote-avatar" :src="author.avatar || ''" alt="" @click="openUserPage" />
-      <img
-        class="dote-avatar origin-user"
+      <button
+        class="dote-avatar profile-trigger"
+        type="button"
+        :aria-label="(author.displayName || author.handle) + 'のプロフィール'"
+        @click="openUserPage($event, author)"
+      >
+        <img v-if="author.avatar" :src="author.avatar" alt="" />
+      </button>
+      <button
+        v-if="originAuthor"
+        class="dote-avatar profile-trigger origin-user"
         :class="{ mini: props.type === 'repost' }"
-        v-if="props.originAuthor"
-        :src="props.originAuthor?.avatar || ''"
-        alt=""
-        @click="openOriginPage"
-      />
+        type="button"
+        :aria-label="(originAuthor.displayName || originAuthor.handle) + 'のプロフィール'"
+        @click="openUserPage($event, originAuthor)"
+      >
+        <img v-if="originAuthor.avatar" :src="originAuthor.avatar" alt="" />
+      </button>
       <div class="text-container" :class="[lineStyle]">
         <span class="text">{{ text }}</span>
       </div>
@@ -98,6 +109,19 @@ const openOriginPage = () => {
 </template>
 
 <style lang="scss" scoped>
+.profile-trigger {
+  padding: 0;
+  font-family: inherit;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+
+  &:focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+}
+
 .username {
   display: flex;
   align-items: center;
@@ -114,10 +138,17 @@ const openOriginPage = () => {
   width: var(--post-avatar-size);
   height: var(--post-avatar-size);
   margin: 0 0 auto 0;
-  object-fit: cover;
   overflow: hidden;
   border: 1px solid rgba(255, 255, 255, 0.24);
   border-radius: 50%;
+
+  img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
   &.mini {
     position: relative;
     top: var(--post-avatar-mini-offset);

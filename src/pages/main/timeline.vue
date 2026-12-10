@@ -928,7 +928,10 @@ onBeforeUnmount(() => {
       </section>
       <BlueskyPostListView
         v-else-if="
-          (frame.destination.kind === 'author' || frame.destination.kind === 'search') && timelineStore.currentUser
+          (frame.destination.kind === 'author' ||
+            frame.destination.kind === 'blueskyProfile' ||
+            frame.destination.kind === 'search') &&
+          timelineStore.currentUser
         "
         v-show="frame === currentView"
         :destination="frame.destination"

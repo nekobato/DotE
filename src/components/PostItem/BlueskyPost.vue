@@ -9,7 +9,7 @@ import {
   resolveBlueskyFeedItemId,
 } from "@/utils/bluesky";
 import { ipcSend } from "@/utils/ipc";
-import { resolveBlueskyPostUrl, resolveBlueskyProfileUrl } from "@/utils/blueskyWebUrl";
+import { resolveBlueskyPostUrl } from "@/utils/blueskyWebUrl";
 import { resolvePostCreatedAt } from "@/utils/postDate";
 import { blueskyThreadTarget } from "@/utils/postThread";
 import { AppBskyFeedDefs } from "@atproto/api";
@@ -110,12 +110,6 @@ const threadTarget = computed(() => blueskyThreadTarget(props.post.post.uri, pro
 const openPost = () => {
   const url = resolveBlueskyPostUrl(props.post.post.uri);
   if (url) ipcSend("open-url", { url });
-};
-
-const openUserPage = () => {
-  ipcSend("open-url", {
-    url: resolveBlueskyProfileUrl(props.post.post.author.did),
-  });
 };
 
 const repost = () => {
@@ -244,7 +238,6 @@ const runPostAction = (command: string) => {
           :quotedRecord="quotedRecord"
           :lineStyle="props.lineStyle"
           :currentInstanceUrl="props.currentInstanceUrl"
-          @openUserPage="openUserPage"
         />
         <BlueskyPostContent
           v-if="props.showEmbeddedQuote && postType[1] && quotedRecord"
@@ -254,7 +247,6 @@ const runPostAction = (command: string) => {
           :quotedRecord="quotedRecord"
           :lineStyle="props.lineStyle"
           :currentInstanceUrl="props.currentInstanceUrl"
-          @openUserPage="openUserPage"
         />
       </div>
     </div>
