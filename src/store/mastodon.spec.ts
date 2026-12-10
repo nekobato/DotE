@@ -138,6 +138,83 @@ describe("Mastodon server notification read state", () => {
 const toot = (id: string, bookmarked = false): MastodonToot =>
   ({ id, bookmarked, favourites_count: 0, reblogs_count: 0, reblogged: false }) as MastodonToot;
 
+describe("Mastodon status refresh", () => {
+  it("returns the refreshed status and updates the requesting account after switching timelines", async () => {
+    const { root, timeline, mastodon } = setup();
+    const original = { ...toot("100"), content: "Before", favourites_count: 2 };
+    const updated = { ...original, content: "After", favourites_count: 9, favourited: true };
+    const otherPost = { ...original, content: "Another timeline", favourited: false };
+    const source = root.timelines[0];
+    source.posts = [original];
+    root.users.push({ ...root.users[0], id: "another", token: "other-token" });
+    root.timelines.push({
+      ...source,
+      id: "other-timeline",
+      userId: "another",
+      available: false,
+      posts: [otherPost],
+    });
+
+    let reply!: (value: unknown) => void;
+    invoke.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          reply = resolve;
+        }),
+    );
+    const refresh = mastodon.updatePost({ id: original.id });
+    expect(invoke).toHaveBeenCalledWith("api", {
+      method: "mastodon:getStatus",
+      id: original.id,
+      instanceUrl: "https://mastodon.example",
+      token: "test",
+    });
+
+    source.available = false;
+    root.timelines[1].available = true;
+    expect(timeline.currentUser?.id).toBe("another");
+    reply({ ok: true, data: updated });
+
+    await expect(refresh).resolves.toEqual(updated);
+    expect(source.posts).toEqual([updated]);
+    expect(root.timelines[1].posts).toEqual([otherPost]);
+  });
+
+  it("shares overlapping requests for the explicit account and allows a later refresh", async () => {
+    const { root, mastodon } = setup();
+    root.users.push({ ...root.users[0], id: "another", token: "other-token" });
+    const first = { ...toot("100"), content: "First", favourites_count: 2 };
+    const second = { ...first, content: "Second", favourites_count: 9 };
+    invoke.mockResolvedValueOnce({ ok: true, data: first }).mockResolvedValueOnce({ ok: true, data: second });
+
+    const request = { id: first.id, userId: "another" };
+    await expect(Promise.all([mastodon.updatePost(request), mastodon.updatePost(request)])).resolves.toEqual([
+      first,
+      first,
+    ]);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("api", {
+      method: "mastodon:getStatus",
+      id: first.id,
+      instanceUrl: "https://mastodon.example",
+      token: "other-token",
+    });
+    await expect(mastodon.updatePost(request)).resolves.toEqual(second);
+  });
+
+  it("ignores a response from before the account's credentials changed", async () => {
+    const { root, mastodon } = setup();
+    const original = toot("100");
+    root.timelines[0].posts = [original];
+    invoke.mockResolvedValueOnce({ ok: true, data: { ...original, favourites_count: 9 } });
+
+    const refresh = mastodon.updatePost({ id: original.id });
+    root.users[0].token = "new-token";
+
+    await expect(refresh).resolves.toBeUndefined();
+    expect(root.timelines[0].posts).toEqual([original]);
+  });
+});
+
 describe("Mastodon bookmark timelines", () => {
   it("starts and continues the timeline using the server's bookmark cursor", async () => {
     const { root, mastodon } = setup();

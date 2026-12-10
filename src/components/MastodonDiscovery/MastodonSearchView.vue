@@ -5,7 +5,7 @@ import ViewHeader from "@/components/BlueskyDiscovery/BlueskyViewHeader.vue";
 import { useMastodonStore } from "@/store/mastodon";
 import type { MastodonAccount, MastodonSearchResult, MastodonToot } from "@/types/mastodon";
 import { mastodonViewActionsKey } from "@/types/mastodon-discovery";
-import { mastodonAccountAddress } from "@/utils/mastodon";
+import { mastodonAccountAddress, replaceRefreshedMastodonStatus } from "@/utils/mastodon";
 import type { ApiErrorPayload } from "@shared/types/ipc";
 import { MASTODON_SEARCH_PAGE_SIZE, type MastodonSearchType } from "@shared/types/mastodon";
 import MastodonFeedback from "./MastodonFeedback.vue";
@@ -175,8 +175,10 @@ onBeforeUnmount(() => {
       <MastodonStatusList
         :posts="posts"
         :instance-url="instanceUrl"
+        :user-id="userId"
         @reply="emit('reply', $event)"
         @boost="emit('boost', $event)"
+        @post-refreshed="(source, updated) => (posts = replaceRefreshedMastodonStatus(posts, source, updated))"
       />
       <p class="status" v-if="loading" role="status">検索中…</p>
       <MastodonFeedback v-else-if="error" :error="error" action="検索">

@@ -22,6 +22,7 @@ const accountRequired: ApiInvokeFailure = {
 export const useMastodonStore = defineStore("mastodon", () => {
   const store = useStore();
   const bookmarkSessions = reactive(new Map<string, BookmarkSession>());
+  const postRefreshes = new Map<string, Promise<MastodonToot | undefined>>();
   let bookmarkVersion = 0;
   let timelineStore: ReturnType<typeof useTimelineStore>;
 
@@ -244,19 +245,36 @@ export const useMastodonStore = defineStore("mastodon", () => {
     }
   };
 
-  const updatePost = async ({ id }: { id: string }) => {
-    const timeline = getTimelineStore();
-    if (!store.timelines[timeline.currentIndex] || !timeline.currentUser) return;
+  /** Refresh a status and update timelines belonging to the account that requested it. */
+  const updatePost = async ({
+    id,
+    userId = getTimelineStore().currentUser?.id,
+  }: {
+    id: string;
+    userId?: string;
+  }): Promise<MastodonToot | undefined> => {
+    if (!userId) return;
+    const access = accessForAccount(userId);
+    if (!access) return;
 
-    const result = await ipcInvoke("api", {
-      method: "mastodon:getStatus",
-      instanceUrl: timeline.currentInstance?.url,
-      token: timeline.currentUser.token,
-      id: id,
+    const key = JSON.stringify([userId, id, access.instanceUrl, access.token]);
+    const pending = postRefreshes.get(key);
+    if (pending) return pending;
+
+    const refresh = requestForAccount<MastodonToot>(userId, { method: "mastodon:getStatus", id }).then((result) => {
+      if (!sameAccess(access, accessForAccount(userId))) return;
+
+      const status = unwrapApiResult(result, `${id}の取得失敗`);
+      if (status?.id !== id) return;
+      updatePostAcrossTimelines(store.timelines, status, userId);
+      return status;
     });
-    const res = unwrapApiResult(result, `${id}の取得失敗`);
-    if (!res) return;
-    updatePostAcrossTimelines(store.timelines, res, timeline.currentUser.id);
+    postRefreshes.set(key, refresh);
+    try {
+      return await refresh;
+    } finally {
+      postRefreshes.delete(key);
+    }
   };
 
   /**

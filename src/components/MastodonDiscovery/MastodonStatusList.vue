@@ -5,10 +5,17 @@ import { useStore } from "@/store";
 import { useMastodonStore } from "@/store/mastodon";
 import type { MastodonToot as Status } from "@/types/mastodon";
 
-defineProps<{ posts: Status[]; instanceUrl: string }>();
-const emit = defineEmits<{ reply: [Status]; boost: [Status] }>();
+const props = defineProps<{ posts: Status[]; instanceUrl: string; userId: string }>();
+const emit = defineEmits<{ reply: [Status]; boost: [Status]; postRefreshed: [source: Status, updated: Status] }>();
 const store = useStore();
 const mastodon = useMastodonStore();
+
+/** Deliver a refreshed status to the view that requested it. */
+const refreshPost = async (source: Status, { id }: { id: string }) => {
+  const userId = props.userId;
+  const updated = await mastodon.updatePost({ id, userId });
+  if (updated && props.userId === userId) emit("postRefreshed", source, updated);
+};
 </script>
 
 <template>
@@ -22,7 +29,7 @@ const mastodon = useMastodonStore();
       :instance-url="instanceUrl"
       @reply="emit('reply', $event)"
       @boost="emit('boost', $event)"
-      @refresh-post="mastodon.updatePost"
+      @refresh-post="refreshPost(post, $event)"
     />
   </PostList>
 </template>

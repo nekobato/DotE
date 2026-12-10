@@ -7,7 +7,7 @@ import { useMastodonStore } from "@/store/mastodon";
 import type { MastodonAccount, MastodonRelationship, MastodonStatusPage, MastodonToot } from "@/types/mastodon";
 import { mastodonViewActionsKey } from "@/types/mastodon-discovery";
 import { ipcSend } from "@/utils/ipc";
-import { mastodonAccountAddress, parseMastodonText } from "@/utils/mastodon";
+import { mastodonAccountAddress, parseMastodonText, replaceRefreshedMastodonStatus } from "@/utils/mastodon";
 import { vSafeHtml } from "@/utils/safeHtmlDirective";
 import type { ApiErrorPayload } from "@shared/types/ipc";
 import type { MastodonRelationshipAction } from "@shared/types/mastodon";
@@ -246,8 +246,10 @@ onBeforeUnmount(() => {
       <MastodonStatusList
         :posts="posts"
         :instance-url="instanceUrl"
+        :user-id="userId"
         @reply="emit('reply', $event)"
         @boost="emit('boost', $event)"
+        @post-refreshed="(source, updated) => (posts = replaceRefreshedMastodonStatus(posts, source, updated))"
       />
       <p v-if="postLoading" class="status" role="status">投稿を取得中…</p>
       <MastodonFeedback v-else-if="postError" :error="postError" action="投稿を取得">

@@ -1,6 +1,6 @@
 import type { MastodonChannelName } from "@shared/types/store";
 import type { ApiErrorPayload } from "@shared/types/ipc";
-import type { MastodonAccount } from "@/types/mastodon";
+import type { MastodonAccount, MastodonToot } from "@/types/mastodon";
 
 export const mastodonChannelsMap: Record<MastodonChannelName, string> = {
   "mastodon:homeTimeline": "ホーム",
@@ -27,6 +27,20 @@ export const mastodonAccountAddress = (account: MastodonAccount, instanceUrl: st
   const acct = (account.acct || account.username).replace(/^@/, "");
   if (acct.includes("@")) return `@${acct}`;
   return `@${acct}@${new URL(instanceUrl).host}`;
+};
+
+/** Update the original list's matching statuses and preserve their boost wrappers. */
+export const replaceRefreshedMastodonStatus = (
+  posts: MastodonToot[],
+  source: MastodonToot,
+  updated: MastodonToot,
+): MastodonToot[] => {
+  if (!posts.includes(source)) return posts;
+  return posts.map((post) => {
+    if (post.id === updated.id) return updated;
+    if (post.reblog?.id === updated.id) return { ...post, reblog: updated };
+    return post;
+  });
 };
 
 export const parseMastodonText = (text: string | null, emojis: { shortcode: string; url: string }[]): string => {
