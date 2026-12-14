@@ -11,6 +11,7 @@ import { defaultChannelNameFromType } from "@/utils/dote";
 import { useBlueskyStore } from "./bluesky";
 import { useMisskeyStore } from "./misskey";
 import { useMastodonStore } from "./mastodon";
+import { useNotificationUnreadStore } from "./notificationUnread";
 import { captureTimelineRequest } from "./timelineRequest";
 import { updatePostAcrossTimelines } from "@/utils/updatePostAcrossTimelines";
 import {
@@ -434,6 +435,7 @@ export const useTimelineStore = defineStore("timeline", () => {
 
     try {
       await markPlatformNotificationsAsRead(timeline, marker);
+      useNotificationUnreadStore().refreshAfterRead(timeline.userId);
       await persistNotificationReadMarker(timeline, marker);
       return true;
     } catch (error) {

@@ -18,13 +18,27 @@ export const misskeyCheckMiAuth = async ({ instanceUrl, sessionId }: { instanceU
   });
 };
 
-export const missekyGetI = async ({ instanceUrl, token }: { instanceUrl: string; token: string }) => {
+/** Fetch the authenticated Misskey account. */
+export const missekyGetI = async <T = unknown>(
+  { instanceUrl, token }: { instanceUrl: string; token: string },
+  timeout?: number,
+) => {
   const url = new URL(`/api/i`, instanceUrl).toString();
-  return requestJson(url, {
+  return requestJson<T>(url, {
     method: "POST",
     headers: baseHeader,
     body: JSON.stringify({ i: token }),
+    timeout,
   });
+};
+
+/** Read Misskey's account-wide notification count without fetching or marking notifications. */
+export const misskeyGetNotificationUnreadCount = async (account: { instanceUrl: string; token: string }) => {
+  const { unreadNotificationsCount, hasUnreadNotification } = await missekyGetI<{
+    unreadNotificationsCount?: number;
+    hasUnreadNotification?: boolean;
+  }>(account, 10_000);
+  return unreadNotificationsCount ?? (hasUnreadNotification === false ? 0 : undefined);
 };
 
 export const misskeyGetEmojis = async ({ instanceUrl }: { instanceUrl: string }) => {

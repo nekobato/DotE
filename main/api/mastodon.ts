@@ -38,11 +38,13 @@ const nextPageCursor = (link: string | null, endpoint: URL) => {
   }
 };
 
-const requestStatusPage = async (url: URL, token: string, limit: number, cursor?: string) => {
+/** Fetch a page and extract its older-page cursor. */
+const requestStatusPage = async (url: URL, token: string, limit: number, cursor?: string, timeout?: number) => {
   url.searchParams.set("limit", String(limit));
   if (cursor) url.searchParams.set("max_id", cursor);
   const { data: posts, headers } = await requestJsonWithHeaders<unknown[]>(url.href, {
     headers: authorization(token),
+    timeout,
   });
   return { posts, nextCursor: nextPageCursor(headers.get("link"), url) };
 };
@@ -401,15 +403,53 @@ export const mastodonGetNotifications = async ({
 /**
  * Fetch Mastodon's notification read marker for the authenticated user.
  */
-export const mastodonGetNotificationMarker = async ({ instanceUrl, token }: { instanceUrl: string; token: string }) => {
+export const mastodonGetNotificationMarker = async ({ instanceUrl, token }: MastodonAccess, timeout?: number) => {
   const url = new URL(`/api/v1/markers`, instanceUrl);
   url.searchParams.append("timeline[]", "notifications");
-  return requestJson(url.toString(), {
-    headers: {
-      ...baseHeader,
-      Authorization: `Bearer ${token}`,
-    },
+  return requestJson<{ notifications?: { last_read_id: string } }>(url.toString(), {
+    headers: authorization(token),
+    timeout,
   });
+};
+
+const notificationCountLimit = 100;
+const notificationRequestTimeout = 10_000;
+
+/** Count notifications newer than the server marker on Mastodon versions before 4.3. */
+const countNotificationsAfterMarker = async (account: MastodonAccess) => {
+  const { notifications } = await mastodonGetNotificationMarker(account, notificationRequestTimeout);
+  const url = new URL("/api/v1/notifications", account.instanceUrl);
+  if (notifications?.last_read_id) url.searchParams.set("since_id", notifications.last_read_id);
+
+  let count = 0;
+  let cursor: string | undefined;
+  do {
+    const page = await requestStatusPage(url, account.token, 40, cursor, notificationRequestTimeout);
+    count += page.posts.length;
+    if (page.posts.length === 0 || count >= notificationCountLimit) break;
+    if (page.nextCursor && page.nextCursor === cursor) {
+      throw new Error("Mastodon notification pagination did not advance");
+    }
+    cursor = page.nextCursor;
+  } while (cursor);
+
+  return Math.min(count, notificationCountLimit);
+};
+
+/** Get the server-side unread count up to the badge's 99+ display threshold. */
+export const mastodonGetNotificationUnreadCount = async (account: MastodonAccess) => {
+  const url = new URL("/api/v1/notifications/unread_count", account.instanceUrl);
+  url.searchParams.set("limit", String(notificationCountLimit));
+  try {
+    const { count } = await requestJson<{ count: number }>(url.href, {
+      headers: authorization(account.token),
+      timeout: notificationRequestTimeout,
+    });
+    return count;
+  } catch (error) {
+    if (error instanceof ApiError && error.details.status === 404) return countNotificationsAfterMarker(account);
+    throw error;
+  }
 };
 
 /**

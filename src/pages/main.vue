@@ -4,14 +4,17 @@ import type { PublishedPost } from "@shared/types/postDraft";
 import { useStore } from "@/store";
 import { useSettingsStore } from "@/store/settings";
 import { useTimelineStore } from "@/store/timeline";
+import { useNotificationUnreadStore } from "@/store/notificationUnread";
 import { onBeforeMount, onBeforeUnmount, watch } from "vue";
 import { RouterView, useRouter, useRoute } from "vue-router";
 import { useStream } from "@/composables/useStream";
+import { useEventListener, useIntervalFn } from "@vueuse/core";
 
 const router = useRouter();
 const route = useRoute();
 const store = useStore();
 const timelineStore = useTimelineStore();
+const notificationUnreadStore = useNotificationUnreadStore();
 const settingsStore = useSettingsStore();
 const { initStream, disconnectAllStreams, setupIpcHandlers } = useStream();
 const disposeIpcHandlers = setupIpcHandlers();
@@ -28,6 +31,24 @@ window.ipc?.on("set-mode", (_, { mode, reflect }) => {
 });
 
 window.ipc?.on("resume-timeline", () => {});
+
+const { pause: pauseUnreadRefresh, resume: resumeUnreadRefresh } = useIntervalFn(
+  notificationUnreadStore.refresh,
+  30_000,
+  {
+    immediate: false,
+    immediateCallback: true,
+  },
+);
+watch(
+  () => notificationUnreadStore.accountIds.join(","),
+  (accountIds) => {
+    if (accountIds) resumeUnreadRefresh();
+    else pauseUnreadRefresh();
+  },
+  { immediate: true },
+);
+useEventListener("focus", notificationUnreadStore.refresh);
 
 /**
  * Return the reactive sources that define the active stream subscription.

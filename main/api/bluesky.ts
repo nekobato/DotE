@@ -295,6 +295,14 @@ export const blueskyGetNotifications = async ({
   });
 };
 
+/** Read Bluesky's account-wide notification count without advancing its seen timestamp. */
+export const blueskyGetNotificationUnreadCount = async ({ did }: { did: string }) => {
+  return withAgent(did, async (agent) => {
+    const result = await agent.countUnreadNotifications(undefined, { signal: AbortSignal.timeout(10_000) });
+    return result.data.count;
+  });
+};
+
 /**
  * Mark Bluesky notifications as seen up to the supplied timestamp.
  */
