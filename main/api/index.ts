@@ -40,6 +40,7 @@ export const apiRequest = {
   ["misskey:getMyAntennas"]: misskeyRequest.misskeyGetMyAntennas,
   ["misskey:getUserLists"]: misskeyRequest.misskeyGetUserLists,
   ["misskey:getNotifications"]: misskeyRequest.misskeyGetNotifications,
+  ["misskey:getNotificationUnreadCount"]: misskeyRequest.misskeyGetNotificationUnreadCount,
   ["misskey:markAllNotificationsAsRead"]: misskeyRequest.misskeyMarkAllNotificationsAsRead,
 
   ["mastodon:registerApp"]: mastodonRequest.mastodonRegisterApp,
@@ -60,6 +61,7 @@ export const apiRequest = {
   ["mastodon:getTimelineHashtag"]: mastodonRequest.mastodonGetTimelineHashtag,
   ["mastodon:getTimelineList"]: mastodonRequest.mastodonGetTimelineList,
   ["mastodon:getNotifications"]: mastodonRequest.mastodonGetNotifications,
+  ["mastodon:getNotificationUnreadCount"]: mastodonRequest.mastodonGetNotificationUnreadCount,
   ["mastodon:getNotificationMarker"]: mastodonRequest.mastodonGetNotificationMarker,
   ["mastodon:updateNotificationMarker"]: mastodonRequest.mastodonUpdateNotificationMarker,
   ["mastodon:uploadMedia"]: mastodonRequest.mastodonUploadMedia,
@@ -87,6 +89,7 @@ export const apiRequest = {
   ["bluesky:getSavedFeeds"]: blueskyRequest.blueskyGetSavedFeeds,
   ["bluesky:resolveFeed"]: blueskyRequest.blueskyResolveFeed,
   ["bluesky:getNotifications"]: blueskyRequest.blueskyGetNotifications,
+  ["bluesky:getNotificationUnreadCount"]: blueskyRequest.blueskyGetNotificationUnreadCount,
   ["bluesky:updateSeenNotifications"]: blueskyRequest.blueskyUpdateSeenNotifications,
   ["bluesky:getPosts"]: blueskyRequest.blueskyGetPosts,
   ["bluesky:getPostThread"]: blueskyRequest.blueskyGetPostThread,

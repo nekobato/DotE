@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import router from "@/router";
 import { useTimelineStore } from "@/store/timeline";
+import { useNotificationUnreadStore } from "@/store/notificationUnread";
 import { ipcSend } from "@/utils/ipc";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { Icon } from "@iconify/vue";
@@ -18,6 +19,7 @@ import { blueskyChannelsMap, blueskyDiscoveryLabel } from "@/utils/bluesky";
 import type { BlueskyDiscoveryDestination } from "@/types/bluesky-discovery";
 import type { MastodonDiscoveryDestination } from "@/types/mastodon-discovery";
 import { resolvePlatformIconUrl } from "@/utils/platformIcon";
+import { isNotificationChannel } from "@/utils/notifications";
 import { webSocketState } from "@/utils/misskeyStream";
 import {
   useMisskeyTimelineConnectionStore,
@@ -34,6 +36,7 @@ import type {
 
 const store = useStore();
 const timelineStore = useTimelineStore();
+const notificationUnreadStore = useNotificationUnreadStore();
 const usersStore = useUsersStore();
 const instanceStore = useInstanceStore();
 const misskeyTimelineConnectionStore = useMisskeyTimelineConnectionStore();
@@ -163,6 +166,13 @@ const isBluesky = computed(() => timelineStore.currentInstance?.type === "bluesk
 const isMastodon = computed(() => timelineStore.currentInstance?.type === "mastodon");
 
 const timelineWithImages = computed(() => {
+  const badgeRows = new Map<string, (typeof store.timelines)[number]>();
+  for (const timeline of store.timelines) {
+    const row = badgeRows.get(timeline.userId);
+    if (!row || (!isNotificationChannel(row.channel) && isNotificationChannel(timeline.channel))) {
+      badgeRows.set(timeline.userId, timeline);
+    }
+  }
   return store.$state.timelines.map((timeline) => {
     const instance = instanceStore.findInstanceByUserId(timeline.userId);
     const user = usersStore.findUser(timeline.userId);
@@ -172,12 +182,21 @@ const timelineWithImages = computed(() => {
       accountHost: getInstanceDisplayHost(instance),
       channelLabel: blueskyDiscoveryLabel(timeline) ?? getChannelLabel(timeline.channel),
       images: toTimelineImages(instance, user, timeline.channel),
-      unreadCount: timelineStore.getNotificationUnreadCount(timeline.id),
+      unreadCount:
+        badgeRows.get(timeline.userId)?.id === timeline.id
+          ? (notificationUnreadStore.getUnreadCount(timeline.userId) ?? 0)
+          : 0,
     };
   });
 });
 
 const currentNotificationUnreadCount = computed(() => timelineStore.currentNotificationUnreadCount);
+const displayedNotificationUnreadCount = computed(
+  () => notificationUnreadStore.getUnreadCount(timelineStore.current?.userId) ?? currentNotificationUnreadCount.value,
+);
+const showNotificationDot = computed(
+  () => !timelineStore.isCurrentNotificationTimeline && notificationUnreadStore.hasUnread,
+);
 
 const currentEmojis = computed(() => {
   if (timelineStore.currentInstance?.type !== "misskey") return [];
@@ -245,8 +264,10 @@ const webSocketStatusView = computed(
   () => webSocketStatusViewMap[webSocketStatus.value] ?? webSocketStatusViewMap[webSocketState.CLOSED],
 );
 
+/** Toggle the timeline picker and refresh the counts when opening it. */
 const toggleMenu = () => {
   isDetailVisible.value = !isDetailVisible.value;
+  if (isDetailVisible.value) void notificationUnreadStore.refresh();
 };
 
 const openDiscovery = (kind: "search" | "addFeed" | "mastodonSearch") => {
@@ -407,7 +428,7 @@ onBeforeUnmount(() => {
         class="timeline-images open-button"
         :class="{ open: isDetailVisible }"
         type="button"
-        aria-label="タイムライン切替"
+        :aria-label="showNotificationDot ? 'タイムライン切替（未読通知あり）' : 'タイムライン切替'"
         :aria-expanded="isDetailVisible"
         :title="currentLabel"
         @click="toggleMenu"
@@ -438,7 +459,11 @@ onBeforeUnmount(() => {
           @error="hideTimelineImage"
         />
         <ChannelIcon v-if="currentTimelineImages.channel" :channel="currentTimelineImages.channel" />
-        <NotificationBadge :count="currentNotificationUnreadCount" />
+        <NotificationBadge
+          v-if="timelineStore.isCurrentNotificationTimeline"
+          :count="displayedNotificationUnreadCount"
+        />
+        <span v-else-if="showNotificationDot" class="notification-dot" aria-hidden="true" />
       </button>
     </div>
     <div
@@ -637,7 +662,7 @@ onBeforeUnmount(() => {
   min-width: 18px;
   height: 18px;
   padding: 0 5px;
-  color: #ffffff;
+  color: #141923;
   font-weight: bold;
   font-size: var(--font-size-10);
   line-height: 1;
@@ -645,6 +670,17 @@ onBeforeUnmount(() => {
   background: var(--color-accent);
   border: 1px solid var(--dote-background-color);
   border-radius: 9px;
+  pointer-events: none;
+}
+.notification-dot {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  width: 10px;
+  height: 10px;
+  background: var(--color-accent);
+  border: 1px solid var(--dote-background-color);
+  border-radius: 50%;
   pointer-events: none;
 }
 .summary {
