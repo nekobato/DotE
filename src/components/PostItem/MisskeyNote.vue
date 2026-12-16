@@ -142,7 +142,7 @@ const runPostAction = (command: string) => {
 };
 
 // Setup stream subscription
-if (props.subscribeToUpdates) setupStreamSubscription();
+setupStreamSubscription(props);
 </script>
 
 <template>

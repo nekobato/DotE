@@ -438,16 +438,14 @@ export const useMisskeyStore = defineStore("misskey", () => {
     return true;
   };
 
-  const addReaction = async ({ postId, reaction }: { postId: string; reaction: string }) => {
-    updateNotesById(postId, (note) => {
-      incrementReaction(note, reaction);
-    });
+  /** Apply a captured reaction only to the account that received it. */
+  const addReaction = ({ postId, reaction, userId }: { postId: string; reaction: string; userId: string }) => {
+    updateNotesById(postId, (note) => incrementReaction(note, reaction), { userId });
   };
 
-  const removeReaction = async ({ postId, reaction }: { postId: string; reaction: string }) => {
-    updateNotesById(postId, (note) => {
-      decrementReaction(note, reaction);
-    });
+  /** Remove a captured reaction without changing another account's copy. */
+  const removeReaction = ({ postId, reaction, userId }: { postId: string; reaction: string; userId: string }) => {
+    updateNotesById(postId, (note) => decrementReaction(note, reaction), { userId });
   };
 
   const normalizeReactionEmojiKey = (reaction: string) => {
@@ -479,10 +477,12 @@ export const useMisskeyStore = defineStore("misskey", () => {
 
   const applyReactionEmojiFromStream = ({
     postId,
+    userId,
     reaction,
     emoji,
   }: {
     postId: string;
+    userId: string;
     reaction: string;
     emoji?: StreamEmoji;
   }) => {
@@ -494,9 +494,13 @@ export const useMisskeyStore = defineStore("misskey", () => {
     const url = extractEmojiUrl(emoji) ?? getLocalEmojiUrl(reactionKey);
     if (!url) return false;
 
-    updateNotesById(postId, (note) => {
-      note.reactionEmojis[reactionKey] = url;
-    });
+    updateNotesById(
+      postId,
+      (note) => {
+        note.reactionEmojis[reactionKey] = url;
+      },
+      { userId },
+    );
     return true;
   };
 
@@ -564,7 +568,7 @@ export const useMisskeyStore = defineStore("misskey", () => {
     const reactionKey = normalizeReactionEmojiKey(reaction);
     if (!reactionKey) return;
 
-    if (applyReactionEmojiFromStream({ postId, reaction, emoji })) return;
+    if (applyReactionEmojiFromStream({ postId, reaction, emoji, userId: currentUser.id })) return;
 
     if (getLocalEmojiUrl(reactionKey)) return;
 

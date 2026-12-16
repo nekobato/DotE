@@ -1,10 +1,14 @@
 import type { Instance, Timeline, User, Settings } from "@shared/types/store";
 import type { PostDraftCommand, PostDraftCommandResult } from "@shared/types/postDraft";
-import type { ApiInvokeResult } from "@shared/types/ipc";
+import type { ApiInvokeResult, IpcSendEventMaps } from "@shared/types/ipc";
 import type { AutoUpdateState } from "@shared/types/update";
 import { summarizeDiagnosticError } from "@shared/diagnostics";
 
-export const ipcSend = (event: string, payload?: object) => {
+/** Send a renderer event, requiring the declared payload for typed channels. */
+export const ipcSend = <Event extends string>(
+  event: Event,
+  ...[payload]: Event extends keyof IpcSendEventMaps ? [IpcSendEventMaps[Event]] : [object?]
+) => {
   if (typeof window === "undefined") return;
   window.ipc?.send(event, JSON.stringify(payload));
 };

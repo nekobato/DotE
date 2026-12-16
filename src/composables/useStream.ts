@@ -15,6 +15,7 @@ import { useMisskeyStore } from "@/store/misskey";
 import { useMisskeyTimelineConnectionStore } from "@/store/misskeyTimelineConnection";
 import { useBlueskyStore } from "@/store/bluesky";
 import type { AppBskyFeedDefs } from "@atproto/api";
+import type { MisskeyNoteCommand } from "@shared/types/ipc";
 
 type TimelineAddPostPayload = {
   post: MastodonToot | AppBskyFeedDefs.FeedViewPost;
@@ -51,10 +52,11 @@ export function useStream() {
           break;
       }
     },
-    onNoteUpdated: async (event, data) => {
+    onNoteUpdated: (event, data, { userId, instanceUrl }) => {
+      if (timelineStore.currentUser?.id !== userId || timelineStore.currentInstance?.url !== instanceUrl) return;
       switch (event) {
         case "reacted":
-          await misskeyStore.addReaction({ postId: data.id, reaction: data.body.reaction });
+          misskeyStore.addReaction({ postId: data.id, reaction: data.body.reaction, userId });
           misskeyStore.ensureReactionEmoji({
             postId: data.id,
             reaction: data.body.reaction,
@@ -62,7 +64,7 @@ export function useStream() {
           });
           break;
         case "unreacted":
-          await misskeyStore.removeReaction({ postId: data.id, reaction: data.body.reaction });
+          misskeyStore.removeReaction({ postId: data.id, reaction: data.body.reaction, userId });
           break;
         default:
           console.warn("unhandled noteUpdated", data);
@@ -190,14 +192,8 @@ export function useStream() {
     };
 
     addIpcDisposer(
-      window.ipc?.on("stream:sub-note", (_, data: { postId: string }) => {
-        misskeyStream.subNote(data.postId);
-      }),
-    );
-
-    addIpcDisposer(
-      window.ipc?.on("stream:unsub-note", (_, data: { postId: string }) => {
-        misskeyStream.unsubNote(data.postId);
+      window.ipc?.on("stream:note-command", (_, command: MisskeyNoteCommand) => {
+        misskeyStream.sendNoteCommand(command);
       }),
     );
 
@@ -340,12 +336,14 @@ export function useStream() {
         misskeyPolling.startPolling(timelineStore.current.updateInterval);
       } else {
         misskeyStream.connect({
-          host: timelineStore.currentInstance.url.replace(/https?:\/\//, ""),
+          userId: timelineStore.currentUser.id,
+          instanceUrl: timelineStore.currentInstance.url,
           channel: current.channel.split(":")[1] as MisskeyStreamChannel,
           token: timelineStore.currentUser.token,
           channelId: current.options?.channelId,
           antennaId: current.options?.antennaId,
           listId: current.options?.listId,
+          tag: current.options?.tag,
         });
         misskeyTimelineConnectionStore.startWebSocket(misskeyStream.state.value);
         startMisskeyHealthCheck();

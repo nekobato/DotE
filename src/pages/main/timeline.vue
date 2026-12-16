@@ -788,6 +788,7 @@ onBeforeUnmount(() => {
           :data-post-id="resolvePostId(post)"
           :post="post as MisskeyNoteType"
           :emojis="emojis"
+          :currentUserId="timelineStore.currentUser?.id"
           :currentInstanceUrl="timelineStore.currentInstance?.url"
           :hideCw="store.settings.misskey.hideCw"
           :showReactions="store.settings.misskey.showReactions"

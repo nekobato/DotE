@@ -19,6 +19,7 @@ interface Props {
     hideCw: boolean;
     showReactions: boolean;
     lineStyle: "all" | "line-1" | "line-2" | "line-3";
+    currentUserId?: string;
     currentInstanceUrl?: string;
   };
   emojis?: any[];
@@ -86,6 +87,7 @@ const blueskyNotifications = computed<BlueskyNotificationType[]>(() => {
     v-for="post in posts"
     :post="post"
     :emojis="emojis || []"
+    :currentUserId="config.currentUserId"
     :currentInstanceUrl="config.currentInstanceUrl"
     :hideCw="config.hideCw"
     :showReactions="config.showReactions"

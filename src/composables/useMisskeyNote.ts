@@ -1,9 +1,12 @@
-import { computed, onBeforeUnmount, onMounted, type ComputedRef, type Ref } from "vue";
-import type { MisskeyNote, PostType, RenoteType } from "@shared/types/misskey";
+/** Resolve the displayed Misskey note and manage its view's lifetime. */
+import { computed, watch, type ComputedRef, type Ref } from "vue";
+import type { MisskeyNote, MisskeyNoteProps, PostType, RenoteType } from "@shared/types/misskey";
 import { note as misskeyNote } from "misskey-js";
+import { nanoid } from "nanoid/non-secure";
 import { parseMisskeyAttachments, resolveMisskeyNote } from "@/utils/misskey";
 import { ipcSend } from "@/utils/ipc";
 
+/** Derive display data and an optional subscription for a note component. */
 export function useMisskeyNote(post: ComputedRef<MisskeyNote> | Ref<MisskeyNote> | MisskeyNote) {
   const postRef = computed(() => {
     if (typeof post === "object" && "value" in post) {
@@ -33,18 +36,25 @@ export function useMisskeyNote(post: ComputedRef<MisskeyNote> | Ref<MisskeyNote>
     return parseMisskeyAttachments(postRef.value);
   });
 
-  const setupStreamSubscription = () => {
-    onMounted(() => {
-      ipcSend("stream:sub-note", {
-        postId: postRef.value.id,
-      });
-    });
-
-    onBeforeUnmount(() => {
-      ipcSend("stream:unsub-note", {
-        postId: postRef.value.id,
-      });
-    });
+  /** Release the exact view previously acquired, even if this component is reused. */
+  const setupStreamSubscription = (
+    props: Pick<MisskeyNoteProps, "currentUserId" | "currentInstanceUrl" | "subscribeToUpdates">,
+  ) => {
+    watch(
+      [
+        () => props.subscribeToUpdates,
+        () => props.currentUserId,
+        () => props.currentInstanceUrl,
+        () => displayNote.value.id,
+      ],
+      ([enabled, userId, instanceUrl, postId], _, onCleanup) => {
+        if (!enabled || !userId || !instanceUrl || !postId) return;
+        const subscription = { userId, instanceUrl, postId, subscriptionId: nanoid() };
+        ipcSend("stream:sub-note", subscription);
+        onCleanup(() => ipcSend("stream:unsub-note", subscription));
+      },
+      { immediate: true },
+    );
   };
 
   return {

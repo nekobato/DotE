@@ -71,6 +71,7 @@ export interface MisskeyNoteBaseProps {
 
 export interface MisskeyNoteProps extends MisskeyNoteBaseProps {
   post: MisskeyNote;
+  currentUserId?: string;
   showReactions?: boolean;
   showActions?: boolean;
   showEmbeddedQuote?: boolean;
