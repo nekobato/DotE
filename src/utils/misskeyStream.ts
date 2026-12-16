@@ -1,7 +1,10 @@
+/** Transport for the active Misskey timeline and main-process note commands. */
+import type { MisskeyNoteCommand, MisskeyStreamAccount, MisskeyStreamConnection } from "@shared/types/ipc";
 import type { MisskeyNote } from "@shared/types/misskey";
 import { computed, ref } from "vue";
 import { nanoid } from "nanoid/non-secure";
 import { useWebSocket } from "@vueuse/core";
+import { ipcSend } from "./ipc";
 
 export const webSocketState = {
   CONNECTING: "CONNECTING",
@@ -9,8 +12,6 @@ export const webSocketState = {
   CLOSING: "CLOSING",
   CLOSED: "CLOSED",
 } as const;
-
-const buildMisskeyStreamUrl = (host: string, token: string) => `wss://${host}/streaming?i=${token}`;
 
 // https://github.com/misskey-dev/misskey/blob/master/packages/backend/src/server/api/stream/ChannelsService.ts
 export type MisskeyStreamChannel =
@@ -29,8 +30,7 @@ export type MisskeyStreamMessage = {
   body: MisskeyNote;
 };
 
-type ConnectOptions = {
-  host: string;
+type ConnectOptions = MisskeyStreamAccount & {
   token: string;
   channel: MisskeyStreamChannel;
   channelId?: string;
@@ -40,6 +40,7 @@ type ConnectOptions = {
   query?: string;
 };
 
+/** Open one socket, assigning a fresh ID to every successful connection. */
 export const useMisskeyStream = ({
   onChannel,
   onNoteUpdated,
@@ -47,56 +48,65 @@ export const useMisskeyStream = ({
   onReconnect,
 }: {
   onChannel: (event: string, data: any) => void;
-  onNoteUpdated: (event: string, data: any) => void;
+  onNoteUpdated: (event: string, data: any, account: MisskeyStreamAccount) => void;
   onEmojiAdded: (event: string, data: any) => void;
   onReconnect: () => void;
 }) => {
   const shouldReconnect = ref(false);
   const reconnecting = ref(false);
-  const webSocketId = ref<string | null>(null);
-  const activeSubscriptions = new Set<string>();
+  let connection: MisskeyStreamConnection | undefined;
   const url = ref<string>();
   const lastConnectOptions = ref<ConnectOptions | null>(null);
 
-  const { status, send, open, close } = useWebSocket(url, {
+  /** Retire the old socket before closing it or starting its replacement. */
+  const retireConnection = () => {
+    if (connection) ipcSend("stream:closed", { connectionId: connection.connectionId });
+    connection = undefined;
+  };
+
+  const { status, send, open, close, ws } = useWebSocket(url, {
     immediate: false,
     autoConnect: false,
     autoReconnect: {
       retries: () => shouldReconnect.value,
       delay: 500,
     },
+    /** Request a fresh replay on both initial open and automatic retry. */
     onConnected() {
       const options = lastConnectOptions.value;
       if (!options) return;
+      const { userId, instanceUrl } = options;
+      connection = { userId, instanceUrl, connectionId: nanoid() };
 
       send(
         JSON.stringify({
           type: "connect",
           body: {
             channel: options.channel,
-            id: webSocketId.value,
+            id: connection.connectionId,
             params: {
               ...(options.channel === "channel" ? { channelId: options.channelId } : {}),
               ...(options.channel === "antenna" ? { antennaId: options.antennaId } : {}),
               ...(options.channel === "userList" ? { listId: options.listId } : {}),
-              ...(options.channel === "hashtag" ? { tag: options.tag } : {}),
+              ...(options.channel === "hashtag" ? { q: [[options.tag]] } : {}),
               ...(options.query ? { query: options.query } : {}),
             },
           },
         }),
       );
+      // Note capture is socket-wide. The channel's optional "connected" reply may never arrive.
+      ipcSend("stream:opened", connection);
 
       if (reconnecting.value) {
         reconnecting.value = false;
         onReconnect();
       }
     },
-    onDisconnected() {
-      if (shouldReconnect.value) {
-        reconnecting.value = true;
-      } else {
-        reconnecting.value = false;
-      }
+    /** Ignore a delayed close from the socket replaced during resume. */
+    onDisconnected(socket) {
+      if (socket !== ws.value) return;
+      retireConnection();
+      reconnecting.value = shouldReconnect.value;
     },
     onError(_, error) {
       console.error("ws:error", error);
@@ -106,14 +116,12 @@ export const useMisskeyStream = ({
         const data = JSON.parse(event.data);
         switch (data.type) {
           case "connected":
-            console.log("ws:connected");
-            handleServerConnected();
             break;
           case "channel":
             onChannel(data.body.type, data.body);
             break;
           case "noteUpdated":
-            onNoteUpdated(data.body.type, data.body);
+            if (connection) onNoteUpdated(data.body.type, data.body, connection);
             break;
           case "emojiAdded":
             onEmojiAdded(data.body.type, data.body);
@@ -128,92 +136,52 @@ export const useMisskeyStream = ({
     },
   });
 
-  const handleServerConnected = () => {
-    if (!activeSubscriptions.size) return;
-    activeSubscriptions.forEach((postId) => {
-      send(
-        JSON.stringify({
-          type: "subNote",
-          body: { id: postId },
-        }),
-      );
-    });
-  };
-
-  const connect = ({ host, token, channel, channelId, antennaId, tag, listId, query }: ConnectOptions) => {
+  /** Start the selected timeline without retaining any previous socket identity. */
+  const connect = (options: ConnectOptions) => {
+    const { instanceUrl, token, channel, channelId, antennaId, tag, listId } = options;
     if (channel === "channel" && !channelId) return;
     if (channel === "antenna" && !antennaId) return;
     if (channel === "userList" && !listId) return;
     if (channel === "hashtag" && !tag) return;
 
+    retireConnection();
     shouldReconnect.value = true;
     reconnecting.value = false;
-    webSocketId.value = nanoid();
-    lastConnectOptions.value = {
-      host,
-      token,
-      channel,
-      channelId,
-      antennaId,
-      tag,
-      listId,
-      query,
-    };
-    url.value = buildMisskeyStreamUrl(host, token);
+    lastConnectOptions.value = options;
+    const host = instanceUrl.replace(/https?:\/\//, "");
+    url.value = `wss://${host}/streaming?i=${token}`;
     open();
   };
 
-  /**
-   * Reconnect with the latest successful connect options.
-   */
+  /** Reopen the configured URL on resume or after a failed health check. */
   const reconnect = (force = false) => {
-    const options = lastConnectOptions.value;
-    if (!options) return;
+    if (!lastConnectOptions.value) return;
     if (!force && (state.value === webSocketState.OPEN || state.value === webSocketState.CONNECTING)) {
       return;
     }
 
     shouldReconnect.value = true;
     reconnecting.value = true;
-    webSocketId.value = nanoid();
-    url.value = buildMisskeyStreamUrl(options.host, options.token);
-    close();
+    retireConnection();
     open();
   };
 
+  /** Stop automatic retries and detach the transport from the note registry. */
   const disconnect = () => {
     shouldReconnect.value = false;
     reconnecting.value = false;
     lastConnectOptions.value = null;
-    activeSubscriptions.clear();
+    retireConnection();
     close();
   };
 
   const state = computed(() => status.value);
 
-  const subNote = (postId: string) => {
-    activeSubscriptions.add(postId);
-    if (state.value === webSocketState.OPEN) {
-      send(
-        JSON.stringify({
-          type: "subNote",
-          body: { id: postId },
-        }),
-      );
-    }
+  /** Never buffer a command for a later socket or forward a stale IPC delivery. */
+  const sendNoteCommand = ({ connectionId, type, postId }: MisskeyNoteCommand) => {
+    if (!connection || connection.connectionId !== connectionId || status.value !== webSocketState.OPEN) return;
+    send(JSON.stringify({ type, body: { id: postId } }), false);
   };
 
-  const unsubNote = (postId: string) => {
-    activeSubscriptions.delete(postId);
-    if (state.value === webSocketState.OPEN) {
-      send(
-        JSON.stringify({
-          type: "unsubNote",
-          body: { id: postId },
-        }),
-      );
-    }
-  };
-
-  return { connect, reconnect, disconnect, state, subNote, unsubNote };
+  return { connect, reconnect, disconnect, state, sendNoteCommand };
 };

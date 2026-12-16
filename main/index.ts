@@ -20,6 +20,7 @@ import { APP_PROTOCOL_PREFIX, APP_PROTOCOL_SCHEME } from "./oauth/constants";
 import { getFonts } from "font-list";
 import { isTrustedIpcSender, trustedIpcHandler } from "./windows/windowSecurity";
 import { createPostDraftService } from "./postDrafts";
+import { createMisskeyNoteSubscriptions } from "./misskeyNoteSubscriptions";
 
 const isElectronRuntime = Boolean(process.versions?.electron);
 const electronApp = (electron as unknown as { app?: typeof app }).app ?? app;
@@ -225,6 +226,7 @@ const start = async () => {
   mainWindow.webContents.on("render-process-gone", resumeShortcuts);
   mediaViewerWindow = createMediaViewerWindow();
   postWindow = createPostWindow();
+  const noteSubscriptions = createMisskeyNoteSubscriptions(mainWindow.webContents, postWindow);
   const postDraft = createPostDraftService({
     directory: path.join(electronApp.getPath("userData"), "post-drafts-v1"),
     getAccount: ({ userId, instanceId }) => {
@@ -304,14 +306,6 @@ const start = async () => {
         postWindow?.center();
         postWindow?.show();
         break;
-      case "stream:sub-note":
-        // TODO: main processへ移植
-        mainWindow?.webContents.send("stream:sub-note", data);
-        break;
-      case "stream:unsub-note":
-        // TODO: main processへ移植
-        mainWindow?.webContents.send("stream:unsub-note", data);
-        break;
       case "quit":
         electronApp?.quit();
         break;
@@ -323,6 +317,10 @@ const start = async () => {
     }
   });
   ipcMain.on("renderer-event", (event, name, payload) => {
+    if (typeof name === "string" && name.startsWith("stream:")) {
+      if (isTrustedIpcSender(event)) noteSubscriptions(event.sender, name, payload);
+      return;
+    }
     if ((name === "post:hide" || name === "post:quit-ready") && event.sender !== postWindow?.webContents) return;
     return onRendererEvent(event, name, payload);
   });

@@ -1,8 +1,11 @@
-import { describe, expect, it } from "vitest";
-import { ref } from "vue";
+import { describe, expect, it, vi } from "vitest";
+import { effectScope, nextTick, reactive, ref } from "vue";
+import { ipcSend } from "@/utils/ipc";
 import type { MisskeyNote } from "@shared/types/misskey";
 import { useMisskeyNote } from "./useMisskeyNote";
 import { useMisskeyReactions } from "./useMisskeyReactions";
+
+vi.mock("@/utils/ipc", () => ({ ipcSend: vi.fn() }));
 
 function note(overrides: Partial<MisskeyNote> = {}): MisskeyNote {
   return {
@@ -119,6 +122,63 @@ describe("Misskey note classification and displayed counts", () => {
     post.value = note({ repliesCount: 0, renoteCount: 0 });
     expect(result.postType.value).toBe("note");
     expect(result.displayNote.value.repliesCount).toBe(0);
+  });
+});
+
+describe("Misskey note subscription lifetime", () => {
+  it("pairs each release with the previous displayed note and account on reuse and unmount", async () => {
+    const send = vi.mocked(ipcSend).mockClear();
+    const scope = effectScope();
+    const props = reactive({
+      subscribeToUpdates: true,
+      currentUserId: "alice",
+      currentInstanceUrl: "https://a.example",
+    });
+    const post = ref(renote());
+    scope.run(() => useMisskeyNote(post).setupStreamSubscription(props));
+    expect(send).toHaveBeenCalledExactlyOnceWith("stream:sub-note", {
+      userId: "alice",
+      instanceUrl: "https://a.example",
+      postId: "original",
+      subscriptionId: expect.any(String),
+    });
+    post.value = renote({ text: "Quote" });
+    await nextTick();
+    props.currentUserId = "bob";
+    props.currentInstanceUrl = "https://b.example";
+    await nextTick();
+    scope.stop();
+    const [first, , second, , third] = send.mock.calls;
+    expect(second[1]).toMatchObject({ userId: "alice", postId: "shared" });
+    expect(third[1]).toMatchObject({ userId: "bob", instanceUrl: "https://b.example", postId: "shared" });
+    expect(send.mock.calls).toEqual([
+      ["stream:sub-note", first[1]],
+      ["stream:unsub-note", first[1]],
+      ["stream:sub-note", second[1]],
+      ["stream:unsub-note", second[1]],
+      ["stream:sub-note", third[1]],
+      ["stream:unsub-note", third[1]],
+    ]);
+  });
+
+  it("skips previews and disabled views and does not churn on a same-ID refresh", async () => {
+    const send = vi.mocked(ipcSend).mockClear();
+    const scope = effectScope();
+    const props = reactive({ subscribeToUpdates: true, currentUserId: "a", currentInstanceUrl: "https://a.example" });
+    const post = ref(note({ id: undefined }));
+    scope.run(() => useMisskeyNote(post).setupStreamSubscription(props));
+    props.subscribeToUpdates = false;
+    post.value = note();
+    await nextTick();
+    expect(send).not.toHaveBeenCalled();
+    props.subscribeToUpdates = true;
+    await nextTick();
+    post.value = note({ text: "Refreshed" });
+    await nextTick();
+    props.subscribeToUpdates = false;
+    await nextTick();
+    scope.stop();
+    expect(send.mock.calls.map(([event]) => event)).toEqual(["stream:sub-note", "stream:unsub-note"]);
   });
 });
 
