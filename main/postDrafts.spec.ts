@@ -66,7 +66,7 @@ function service(type: InstanceType) {
   return createPostDraftService({
     directory,
     onPublished,
-    getAccount: ({ userId, instanceId }) => ({
+    getAccount: async ({ userId, instanceId }) => ({
       instance: { id: instanceId, type, url: "https://example.test", name: "test", iconUrl: "" },
       user: {
         id: userId,
@@ -126,6 +126,13 @@ afterEach(async () => {
 });
 
 describe("post draft persistence", () => {
+  it("excludes drafts whose account is no longer available after the lookup completes", async () => {
+    await save(service("misskey"));
+    const reopened = createPostDraftService({ directory, onPublished, getAccount: async () => undefined });
+    expect(await reopened({ action: "list" })).toEqual([]);
+    await expect(reopened({ action: "load", context })).rejects.toThrow("アカウント");
+  });
+
   it("restores fields and attachment bytes across sessions in only the matching account and context", async () => {
     const first = service("misskey");
     const reply = { ...context, mode: "reply", targetId: "reply-target" } as const;

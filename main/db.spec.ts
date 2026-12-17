@@ -13,6 +13,7 @@ vi.mock("electron", () => ({
     isEncryptionAvailable: () => false,
     encryptString: (value: string) => Buffer.from(value),
     decryptString: (value: Buffer) => value.toString(),
+    decryptStringAsync: vi.fn(async (value: Buffer) => ({ result: value.toString(), shouldReEncrypt: false })),
   },
 }));
 vi.mock("electron-store", async () => {
@@ -69,6 +70,26 @@ describe("instance persistence with the installed electron-store", () => {
     expect(() => Reflect.apply(db.upsertInstance, undefined, [{ ...instance, iconUrl: null }])).toThrow();
     expect(readFileSync(db.store.path, "utf8")).toBe(before);
   });
+});
+
+it("can retry a locked account read without changing the saved credentials or exposing legacy JWTs", async () => {
+  const db = await import("./db");
+  const { safeStorage } = await import("electron");
+  const user = { id: "first", instanceId: "instance", name: "First", avatarUrl: "", token: "" };
+  const saved = [
+    { ...user, token: Buffer.from("test-token").toString("base64") },
+    { ...user, id: "second", blueskySession: { accessJwt: "legacy" } } as unknown as User,
+  ];
+  db.store.set("users", saved);
+  vi.mocked(safeStorage.decryptStringAsync).mockRejectedValueOnce(new Error("locked"));
+  await expect(db.getUserAll()).rejects.toThrow("locked");
+  expect(await db.getUserAll()).toEqual([
+    { ...user, token: "test-token" },
+    { ...user, id: "second", blueskySession: undefined },
+  ]);
+  expect(await db.getUser("first", "other-instance")).toBeUndefined();
+  expect(await db.getUser("first", "instance")).toEqual({ ...user, token: "test-token" });
+  expect(db.store.get("users")).toEqual(saved);
 });
 
 it("reconnects a legacy Bluesky user in place and preserves other account and timeline data", async () => {

@@ -5,10 +5,11 @@ import { useStore } from "@/store";
 import { useSettingsStore } from "@/store/settings";
 import { useTimelineStore } from "@/store/timeline";
 import { useNotificationUnreadStore } from "@/store/notificationUnread";
-import { onBeforeMount, onBeforeUnmount, watch } from "vue";
+import { onBeforeMount, onBeforeUnmount, ref, watch } from "vue";
 import { RouterView, useRouter, useRoute } from "vue-router";
 import { useStream } from "@/composables/useStream";
 import { useEventListener, useIntervalFn } from "@vueuse/core";
+import { summarizeDiagnosticError } from "@shared/diagnostics";
 
 const router = useRouter();
 const route = useRoute();
@@ -91,15 +92,22 @@ watch(
   { immediate: true },
 );
 
-onBeforeMount(async () => {
-  await store.init();
+const startup = ref<"loading" | "ready" | "error">("loading");
 
-  if (timelineStore.isTimelineAvailable) {
-    await router.push("/main/timeline");
-  } else {
-    await router.push("/main/settings");
+/** Keep the window usable while the OS unlocks credentials or a page is loading. */
+const openInitialPage = async () => {
+  startup.value = "loading";
+  try {
+    await store.init();
+    await router.push(timelineStore.isTimelineAvailable ? "/main/timeline" : "/main/settings");
+    startup.value = "ready";
+  } catch (error) {
+    console.error("[main] startup failed", summarizeDiagnosticError(error));
+    startup.value = "error";
   }
-});
+};
+
+onBeforeMount(openInitialPage);
 
 onBeforeUnmount(() => {
   disposeIpcHandlers();
@@ -108,5 +116,26 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <RouterView />
+  <RouterView v-if="startup === 'ready'" />
+  <div v-else class="startup">
+    <p v-if="startup === 'loading'" role="status">アカウントと設定を読み込んでいます…</p>
+    <template v-else>
+      <p role="alert">画面を開けませんでした</p>
+      <button type="button" class="nn-button size-small action" @click="openInitialPage">再試行</button>
+    </template>
+  </div>
 </template>
+
+<style scoped lang="scss">
+.startup {
+  display: grid;
+  gap: 12px;
+  place-content: center;
+  justify-items: center;
+  height: 100%;
+  padding: 16px;
+  color: var(--color-text-body);
+  font-size: var(--font-size-14);
+  background-color: var(--color-background);
+}
+</style>
