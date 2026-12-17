@@ -1,5 +1,6 @@
 import { MastodonNotification, MastodonToot } from "@/types/mastodon";
 import { ipcInvoke } from "@/utils/ipc";
+import { summarizeDiagnosticError } from "@shared/diagnostics";
 import type { MisskeyEntities, MisskeyNote } from "@shared/types/misskey";
 import type { InstanceStore, Settings, Timeline, User } from "@shared/types/store";
 import { defineStore } from "pinia";
@@ -117,6 +118,7 @@ export const useStore = defineStore("store", {
     errors: [],
   }),
   actions: {
+    /** Restore the local state needed to choose the first page. */
     async init() {
       console.info("[store] init:start");
       try {
@@ -124,18 +126,17 @@ export const useStore = defineStore("store", {
         await this.initUsers();
         console.info("[store] init -> initInstances");
         await this.initInstances();
-        console.info("[store] init -> initMisskeyEmojis");
-        await this.initMisskeyEmojis();
-        console.info("[store] init -> initInstanceMeta");
-        await this.initInstanceMeta();
         console.info("[store] init -> initSettings");
         await this.initSettings();
         // An active timeline can start fetching as soon as it becomes available.
         console.info("[store] init -> initTimelines");
         await this.initTimelines();
+        // An unresponsive server must not delay another account's timeline or Settings.
+        void this.initMisskeyEmojis();
+        void this.initInstanceMeta();
         console.info("[store] init:done");
       } catch (error) {
-        console.error("[store] init:failed", error);
+        console.error("[store] init:failed", summarizeDiagnosticError(error));
         throw error;
       }
     },
@@ -145,7 +146,7 @@ export const useStore = defineStore("store", {
         this.$state.users = await ipcInvoke("db:get-users");
         console.info("[store] initUsers:done", { count: this.$state.users.length });
       } catch (error) {
-        console.error("[store] initUsers:failed", error);
+        console.error("[store] initUsers:failed", summarizeDiagnosticError(error));
         throw error;
       }
     },
@@ -179,6 +180,7 @@ export const useStore = defineStore("store", {
         throw error;
       }
     },
+    /** Populate the reactive emoji lists independently of the initial route. */
     async initMisskeyEmojis() {
       console.info("[store] initMisskeyEmojis:start");
       try {
@@ -214,10 +216,11 @@ export const useStore = defineStore("store", {
         );
         console.info("[store] initMisskeyEmojis:complete");
       } catch (error) {
-        console.error("[store] initMisskeyEmojis:failed:throw", error);
-        throw error;
+        this.errors.push({ message: "Misskeyの絵文字を取得できませんでした" });
+        console.error("[store] initMisskeyEmojis:failed:throw", summarizeDiagnosticError(error));
       }
     },
+    /** Update server metadata without blocking other startup requests. */
     async initInstanceMeta() {
       console.info("[store] initInstanceMeta:start");
       const instanceStore = useInstanceStore();
@@ -264,8 +267,8 @@ export const useStore = defineStore("store", {
           }),
         );
       } catch (error) {
-        console.error("[store] initInstanceMeta:failed", error);
-        throw error;
+        this.errors.push({ message: "サーバー情報を取得できませんでした" });
+        console.error("[store] initInstanceMeta:failed", summarizeDiagnosticError(error));
       }
     },
     async initTimelines() {

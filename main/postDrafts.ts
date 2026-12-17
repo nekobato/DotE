@@ -165,7 +165,7 @@ export function createPostDraftService({
   onPublished,
 }: {
   directory: string;
-  getAccount: (context: PostDraftContext) => Account | undefined;
+  getAccount: (context: PostDraftContext) => Promise<Account | undefined>;
   onPublished: (post: PublishedPost) => void;
 }) {
   const store = createPostDraftStore(directory);
@@ -230,7 +230,7 @@ export function createPostDraftService({
     command: Exclude<PostDraftCommand, { action: "list" }>,
     key: string,
   ): Promise<PostDraftCommandResult> => {
-    const account = getAccount(command.context);
+    const account = await getAccount(command.context);
     if (!account) throw new Error("下書きの投稿先アカウントが見つかりません");
     let draft = await store.read(command.context);
     const confirmed = completed.get(key);
@@ -345,8 +345,10 @@ export function createPostDraftService({
 
   return async (command: PostDraftCommand): Promise<PostDraftCommandResult> => {
     if (command.action === "list") {
-      return (await store.list())
-        .filter((draft) => getAccount(draft.context) && !completed.has(postDraftContextKey(draft.context)))
+      const drafts = await store.list();
+      const available = await Promise.all(drafts.map(async ({ context }) => Boolean(await getAccount(context))));
+      return drafts
+        .filter((draft, index) => available[index] && !completed.has(postDraftContextKey(draft.context)))
         .map((draft) => ({ ...summarizePostDraft(draft), status: statusOf(draft) }))
         .sort((a, b) => b.updatedAt - a.updatedAt);
     }

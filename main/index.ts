@@ -229,8 +229,8 @@ const start = async () => {
   const noteSubscriptions = createMisskeyNoteSubscriptions(mainWindow.webContents, postWindow);
   const postDraft = createPostDraftService({
     directory: path.join(electronApp.getPath("userData"), "post-drafts-v1"),
-    getAccount: ({ userId, instanceId }) => {
-      const user = db.getUserAll().find((item) => item.id === userId && item.instanceId === instanceId);
+    getAccount: async ({ userId, instanceId }) => {
+      const user = await db.getUser(userId, instanceId);
       const instance = db.getInstanceAll().find((item) => item.id === instanceId);
       if (user && instance) return { user, instance };
     },

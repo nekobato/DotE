@@ -425,17 +425,20 @@ export const deleteUser = (id: string) => {
   );
 };
 
-export const getUserAll = () => {
-  return store.get("users").map((user) => {
-    user.token = safeStorage.decryptString(Buffer.from(user.token, "base64"));
+/** Keep Electron responsive while the OS requests access to the saved credentials. */
+const readUser = async (user: User): Promise<User> => {
+  const { result: token } = await safeStorage.decryptStringAsync(Buffer.from(user.token, "base64"));
+  const session = user.blueskySession;
+  return { ...user, token, ...(session && "accessJwt" in session && { blueskySession: undefined }) };
+};
 
-    const sessionLike = user.blueskySession as unknown as Record<string, unknown> | undefined;
-    if (sessionLike && "accessJwt" in sessionLike) {
-      user.blueskySession = undefined;
-    }
+/** Restore accounts in their saved order without rewriting the encrypted data. */
+export const getUserAll = () => Promise.all(store.get("users").map(readUser));
 
-    return user;
-  });
+/** Read only the account matching both identifiers of a draft. */
+export const getUser = async (userId: string, instanceId: string) => {
+  const user = store.get("users").find((item) => item.id === userId && item.instanceId === instanceId);
+  if (user) return readUser(user);
 };
 
 export const upsertUser = (user: {
