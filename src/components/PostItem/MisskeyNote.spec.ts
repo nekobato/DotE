@@ -27,6 +27,18 @@ async function render(post: Note, canOpenThread = false) {
 }
 
 describe("Misskey note counts in the timeline", () => {
+  it("offers a separate way to recheck an unconfirmed reaction even when the note has no reactions", async () => {
+    const app = createSSRApp(MisskeyNote, {
+      post: original,
+      lineStyle: "all",
+      hideCw: false,
+      reactionUnconfirmed: true,
+    });
+    const html = await renderToString(app);
+    expect(html).toContain("リアクションの送信結果を確認できません");
+    expect(html).toContain("再確認");
+  });
+
   it("displays the counts with icon-only labels that remain accessible", async () => {
     const html = await render(original);
     expect(html).toContain('aria-label="返信 7件"');

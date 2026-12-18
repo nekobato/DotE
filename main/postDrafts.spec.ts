@@ -12,6 +12,9 @@ import type {
 import type { InstanceType } from "../shared/types/store";
 import { ApiError } from "./api/helpers";
 import { createPostDraftService } from "./postDrafts";
+import { createPostDraftStore } from "./postDraftStore";
+import type { MisskeyNote } from "../shared/types/misskey";
+import type { MastodonToot } from "../src/types/mastodon";
 
 const endpoints = vi.hoisted(() => ({
   misskey: vi.fn(),
@@ -165,6 +168,96 @@ describe("post draft persistence", () => {
 });
 
 describe("post draft publication", () => {
+  it("checks the author and visibility of specified replies before publishing or replaying a draft", async () => {
+    const handler = service("misskey");
+    const reply = { ...context, mode: "reply", targetId: "parent" } as const;
+    const { revision } = await save(handler, reply);
+    const store = createPostDraftStore(directory);
+    const draft = (await store.read(reply))!;
+    draft.source.post = {
+      id: "parent",
+      visibility: "specified",
+      userId: "alice",
+      user: { id: "alice" },
+    } as MisskeyNote;
+    await store.write(draft);
+    const request = {
+      platform: "misskey" as const,
+      text: "返信",
+      cw: null,
+      replyId: "parent",
+      localOnly: false,
+      noExtractMentions: false,
+      noExtractHashtags: false,
+      noExtractEmojis: false,
+      noExtractLinks: false,
+    };
+    for (const invalid of [request, { ...request, visibility: "specified", visibleUserIds: ["other"] }]) {
+      await expect(handler({ action: "publish", context: reply, revision, request: invalid })).rejects.toThrow(
+        "宛先指定",
+      );
+    }
+    await store.write({
+      ...draft,
+      status: "unknown",
+      attempt: { id: "legacy", instanceUrl: "https://example.test", request },
+    });
+    await expect(handler({ action: "retry", context: reply, revision })).rejects.toThrow("宛先指定");
+    expect(endpoints.misskey).not.toHaveBeenCalled();
+    await store.write(draft);
+    endpoints.misskey.mockResolvedValueOnce({ createdNote: { id: "new" } });
+    await handler({
+      action: "publish",
+      context: reply,
+      revision,
+      request: { ...request, visibility: "specified", visibleUserIds: ["alice"] },
+    });
+    expect(endpoints.misskey).toHaveBeenCalledWith(
+      expect.objectContaining({ replyId: "parent", visibility: "specified", visibleUserIds: ["alice"] }),
+    );
+  });
+
+  it.each(["private", "direct", "unlisted"])("does not publish or replay an implicit %s reply", async (visibility) => {
+    const handler = service("mastodon");
+    const reply = { ...context, mode: "reply", targetId: "parent" } as const;
+    const { revision } = await save(handler, reply);
+    const store = createPostDraftStore(directory);
+    const draft = (await store.read(reply))!;
+    draft.source.post = { id: "parent", visibility } as MastodonToot;
+    await store.write(draft);
+    const request = { ...mastodonRequest, inReplyToId: "parent" };
+    await expect(handler({ action: "publish", context: reply, revision, request })).rejects.toThrow("公開範囲");
+
+    await store.write({
+      ...draft,
+      status: "unknown",
+      attempt: { id: "legacy", instanceUrl: "https://example.test", request },
+    });
+    expect(await handler({ action: "load", context: reply })).toMatchObject({
+      status: "unknown",
+      retryBlockedReason: expect.stringContaining("公開範囲"),
+    });
+    await expect(handler({ action: "retry", context: reply, revision })).rejects.toThrow("公開範囲");
+    expect(endpoints.mastodon).not.toHaveBeenCalled();
+  });
+
+  it("keeps the audience on a restricted reply across a restart and a confirmed retry", async () => {
+    const handler = service("mastodon");
+    const reply = { ...context, mode: "reply", targetId: "parent" } as const;
+    const { revision } = await save(handler, reply);
+    const request = { ...mastodonRequest, inReplyToId: "parent", visibility: "direct" } as const;
+    endpoints.mastodon.mockRejectedValueOnce(readError()).mockResolvedValueOnce({ id: "sent" });
+    expect(await handler({ action: "publish", context: reply, revision, request })).toEqual({ status: "unknown" });
+    const reopened = service("mastodon");
+    expect(await reopened({ action: "load", context: reply })).toMatchObject({
+      status: "unknown",
+      content: { mastodon: { visibility: "direct" } },
+    });
+    expect(await reopened({ action: "retry", context: reply, revision })).toMatchObject({ status: "succeeded" });
+    expect(endpoints.mastodon.mock.calls[0][0]).toMatchObject({ visibility: "direct" });
+    expect(endpoints.mastodon.mock.calls[1][0]).toEqual(endpoints.mastodon.mock.calls[0][0]);
+  });
+
   it("keeps a failed Mastodon draft and sends an unchanged retry with the same idempotency key", async () => {
     const handler = service("mastodon");
     const { revision } = await save(handler);

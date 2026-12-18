@@ -7,6 +7,7 @@ import type { PublishedPost } from "@shared/types/postDraft";
 import type { Timeline, InstanceStore } from "@shared/types/store";
 import { MastodonNotification } from "@/types/mastodon";
 import type { BlueskyNotification } from "@/types/bluesky";
+import { timelineSettingError } from "@/utils/timelineSettings";
 import { defaultChannelNameFromType } from "@/utils/dote";
 import { useBlueskyStore } from "./bluesky";
 import { useMisskeyStore } from "./misskey";
@@ -15,28 +16,34 @@ import { useNotificationUnreadStore } from "./notificationUnread";
 import { captureTimelineRequest } from "./timelineRequest";
 import { updatePostAcrossTimelines } from "@/utils/updatePostAcrossTimelines";
 import {
-  countUnreadNotifications,
+  unreadNotifications,
   compareMastodonNotificationIds,
   isBlueskyNotification,
   isNotificationChannel,
   isUnreadNotification,
   resolveLatestNotificationMarker,
+  resolveNotificationId,
   type DotENotification,
   type NotificationReadMarker,
 } from "@/utils/notifications";
 
 export const useTimelineStore = defineStore("timeline", () => {
   const store = useStore();
-  const current = computed(() => store.$state.timelines.find((timeline) => timeline.available));
-  const currentIndex = computed(() => store.$state.timelines.findIndex((timeline) => timeline.available));
+  const current = computed(() => {
+    const selected = store.timelines.filter((timeline) => timeline.available);
+    return selected.length === 1 ? selected[0] : undefined;
+  });
+  const currentIndex = computed(() => (current.value ? store.timelines.indexOf(current.value) : -1));
   const timelines = computed(() => store.$state.timelines);
   const localPublicationIds = new WeakMap<TimelineStore, Set<string>>();
-  const initialRequests = new WeakMap<TimelineStore, symbol>();
-  let lastReadSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  const initialRequests = new WeakMap<TimelineStore, { liveNotifications: Set<string> }>();
+  const pendingNotificationRefresh = new WeakSet<TimelineStore>();
+  const lastReadSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  let selectionTask = Promise.resolve();
   const notificationReadTasks = new Map<string, Promise<boolean>>();
   const timelineSaveTasks = new Map<string, Promise<void>>();
 
-  /** Serialize writes so a selection save cannot overwrite a confirmed read marker. */
+  /** Serialize edits so a settings save cannot overwrite a confirmed read marker. */
   const saveTimeline = async (id: string, write: () => Promise<void>) => {
     const previous = timelineSaveTasks.get(id) ?? Promise.resolve();
     const task = previous.catch(() => {}).then(write);
@@ -119,16 +126,30 @@ export const useTimelineStore = defineStore("timeline", () => {
   /**
    * Persist only the notification read marker onto the latest timeline snapshot.
    */
-  const persistNotificationReadMarker = async (timeline: TimelineStore, marker: NotificationReadMarker) => {
+  const persistNotificationReadMarker = async (
+    timeline: TimelineStore,
+    marker: NotificationReadMarker,
+    userId: string,
+    instanceId: string,
+  ) => {
+    /** A timeline ID can survive an account change in settings. */
+    const ownedTimeline = () =>
+      store.timelines.find(
+        (item) =>
+          item.id === timeline.id &&
+          item.userId === userId &&
+          isNotificationChannel(item.channel) &&
+          store.users.some((user) => user.id === userId && user.instanceId === instanceId),
+      );
     await saveTimeline(timeline.id, async () => {
-      const latestTimeline = store.timelines.find((item) => item.id === timeline.id);
+      const latestTimeline = ownedTimeline();
       if (!latestTimeline) return;
       await ipcInvoke("db:set-timeline", {
         ...toPersistedTimeline(latestTimeline),
         lastReadNotificationId: marker.id,
         lastReadNotificationAt: marker.at,
       });
-      const latest = store.timelines.find((item) => item.id === timeline.id);
+      const latest = ownedTimeline();
       if (latest) applyNotificationReadMarker(latest, marker);
     });
   };
@@ -176,25 +197,26 @@ export const useTimelineStore = defineStore("timeline", () => {
 
   const pendingNewPostsCount = computed(() => getCurrentTimeline()?.pendingNewPosts?.length ?? 0);
   const isReadmoreLocked = computed(() => getCurrentTimeline()?.readmoreLocked ?? false);
-  const notificationUnreadCountByTimelineId = computed(() => {
-    return store.$state.timelines.reduce<Record<string, number>>((counts, timeline) => {
+  const unreadIdsByTimeline = computed(() => {
+    return store.$state.timelines.reduce<Record<string, Set<string>>>((ids, timeline) => {
       if (!isNotificationChannel(timeline.channel)) {
-        return counts;
+        return ids;
       }
 
-      counts[timeline.id] = countUnreadNotifications({
+      const unread = unreadNotifications({
         notifications: timeline.notifications as DotENotification[],
         markerId: timeline.lastReadNotificationId,
         markerAt: timeline.lastReadNotificationAt,
         serverMarkerId: timeline.mastodonNotificationReadId,
       });
-      return counts;
+      ids[timeline.id] = new Set(unread.map(resolveNotificationId));
+      return ids;
     }, {});
   });
   const currentNotificationUnreadCount = computed(() => {
     const timeline = getCurrentTimeline();
     if (!timeline) return 0;
-    return notificationUnreadCountByTimelineId.value[timeline.id] ?? 0;
+    return unreadIdsByTimeline.value[timeline.id]?.size ?? 0;
   });
   const isCurrentNotificationTimeline = computed(() => isNotificationChannel(getCurrentTimeline()?.channel));
 
@@ -243,10 +265,25 @@ export const useTimelineStore = defineStore("timeline", () => {
     timeline.posts = insertByTimestamp(timeline.posts, post).slice(0, store.settings.maxPostCount);
   };
 
-  const setPosts = (posts: DotEPost[]) => {
+  /** Place newer events received during a request around the page without reordering the page itself. */
+  const withLivePosts = (page: DotEPost[], live: DotEPost[]) => {
+    const ids = new Set(page.map(({ id }) => id));
+    const extra = live.filter(({ id }) => !ids.has(id));
+    return extra.reduceRight((items, post) => {
+      const time = postTimestamp(post);
+      return time ? insertByTimestamp(items, post) : [post, ...items];
+    }, page);
+  };
+
+  /** Replace a snapshot without dropping stream events that arrived in flight. */
+  const setPosts = (posts: DotEPost[], previousIds?: Set<string>) => {
     const timeline = getCurrentTimeline();
     if (!timeline) return;
     const local = localPublicationIds.get(timeline);
+    if (previousIds) {
+      const live = timeline.posts.filter(({ id }) => !previousIds.has(id) && !local?.has(id));
+      posts = withLivePosts(posts, live);
+    }
     if (local?.size) {
       const confirmed = new Set(posts.map(({ id }) => id));
       confirmed.forEach((id) => local.delete(id));
@@ -260,41 +297,69 @@ export const useTimelineStore = defineStore("timeline", () => {
     }
   };
 
-  const mergeFetchedPosts = (posts: DotEPost[]) => {
+  /** Keep each overlapping post in its server page position, including the newest entry. */
+  const mergeFetchedPosts = (posts: DotEPost[], sinceId?: string) => {
     const timeline = getCurrentTimeline();
     if (!timeline) return;
     const local = localPublicationIds.get(timeline);
-    if (!local?.size) {
-      const incoming = posts.filter((post) => !timeline.posts.some(({ id }) => id === post.id));
-      if (timeline.readmoreLocked) queuePendingPosts(incoming);
-      else setPosts([...incoming, ...timeline.posts]);
+    const previous = timeline.posts.filter(({ id }) => !local?.has(id));
+    const boundary = sinceId ? previous.findIndex(({ id }) => id === sinceId) : 0;
+    const live = timeline.readmoreLocked
+      ? timeline.pendingNewPosts
+      : previous.slice(0, boundary < 0 ? previous.length : boundary);
+    posts = withLivePosts(
+      posts,
+      live.filter(({ id }) => !local?.has(id)),
+    );
+    if (!timeline.readmoreLocked) {
+      setPosts(uniquePostsById([...posts, ...previous]));
       return;
     }
-
-    if (!timeline.readmoreLocked) {
-      const previous = timeline.posts.filter(({ id }) => !local.has(id));
-      setPosts([...posts, ...previous]);
+    if (!local?.size) {
+      const visible = new Set(previous.map(({ id }) => id));
+      timeline.pendingNewPosts = uniquePostsById(posts).filter(({ id }) => !visible.has(id));
       return;
     }
 
     const byId = new Map(posts.map((post) => [post.id, post]));
     const visible = new Set(timeline.posts.map(({ id }) => id));
     const unconfirmed = timeline.pendingNewPosts.filter(({ id }) => local.has(id) && !byId.has(id));
-    const pending = timeline.pendingNewPosts.filter(({ id }) => !local.has(id));
     byId.forEach((_, id) => local.delete(id));
     timeline.posts = timeline.posts.map((post) => byId.get(post.id) ?? post);
     timeline.pendingNewPosts = unconfirmed.reduce(
       insertByTimestamp,
-      uniquePostsById([...posts, ...pending]).filter(({ id }) => !visible.has(id)),
+      uniquePostsById(posts).filter(({ id }) => !visible.has(id)),
     );
   };
 
+  /** Keep the first occurrence of a notification when pages and live events overlap. */
+  const uniqueNotifications = (items: DotENotification[]): TimelineStore["notifications"] => {
+    const ids = new Set<string>();
+    return items.filter((item) => {
+      const id = resolveNotificationId(item);
+      if (!id || ids.has(id)) return false;
+      ids.add(id);
+      return true;
+    }) as TimelineStore["notifications"];
+  };
+
+  /** Replace the current notification page, including Bluesky cursor resets. */
   const setNotifications = (
     notifications: MisskeyEntities.Notification[] | MastodonNotification[] | BlueskyNotification[],
-    timelineId = getCurrentTimeline()?.id,
   ) => {
-    const timeline = store.timelines.find((item) => item.id === timelineId);
+    const timeline = getCurrentTimeline();
     if (timeline) timeline.notifications = notifications;
+  };
+
+  /** Only stream arrivals can precede the refreshed page. Concurrent pagination stays at the tail. */
+  const mergeNotificationPage = (timeline: TimelineStore, notifications: DotENotification[]) => {
+    const arrivals = initialRequests.get(timeline)?.liveNotifications;
+    const page = new Set(notifications.map(resolveNotificationId));
+    const live = timeline.notifications.filter((item) => {
+      const id = resolveNotificationId(item);
+      return arrivals?.has(id) && !page.has(id);
+    });
+    timeline.notifications = uniqueNotifications([...live, ...notifications, ...timeline.notifications]);
   };
 
   const setMastodonNotificationReadMarker = (timelineId: string, markerId?: string) => {
@@ -317,10 +382,9 @@ export const useTimelineStore = defineStore("timeline", () => {
     if (lastReadAt) {
       timeline.lastReadAt = lastReadAt;
     }
-    if (lastReadSaveTimer) {
-      clearTimeout(lastReadSaveTimer);
-    }
-    lastReadSaveTimer = setTimeout(async () => {
+    clearTimeout(lastReadSaveTimers.get(timeline.id));
+    const timer = setTimeout(async () => {
+      lastReadSaveTimers.delete(timeline.id);
       try {
         await persistTimeline(timeline);
       } catch (error) {
@@ -329,6 +393,7 @@ export const useTimelineStore = defineStore("timeline", () => {
         timeline.lastReadAt = previousLastReadAt;
       }
     }, 400);
+    lastReadSaveTimers.set(timeline.id, timer);
   };
 
   /**
@@ -336,7 +401,7 @@ export const useTimelineStore = defineStore("timeline", () => {
    */
   const getNotificationUnreadCount = (timelineId?: string) => {
     if (!timelineId) return 0;
-    return notificationUnreadCountByTimelineId.value[timelineId] ?? 0;
+    return unreadIdsByTimeline.value[timelineId]?.size ?? 0;
   };
 
   /**
@@ -345,12 +410,7 @@ export const useTimelineStore = defineStore("timeline", () => {
   const isCurrentNotificationUnread = (notification: DotENotification) => {
     const timeline = getCurrentTimeline();
     if (!timeline) return false;
-    return isUnreadNotification({
-      notification,
-      markerId: timeline.lastReadNotificationId,
-      markerAt: timeline.lastReadNotificationAt,
-      serverMarkerId: timeline.mastodonNotificationReadId,
-    });
+    return unreadIdsByTimeline.value[timeline.id]?.has(resolveNotificationId(notification)) ?? false;
   };
 
   /**
@@ -433,10 +493,13 @@ export const useTimelineStore = defineStore("timeline", () => {
       at: new Date().toISOString(),
     };
 
+    const userId = timeline.userId;
+    const instanceId = store.users.find((user) => user.id === userId)?.instanceId;
+    if (!instanceId) return false;
     try {
       await markPlatformNotificationsAsRead(timeline, marker);
-      useNotificationUnreadStore().refreshAfterRead(timeline.userId);
-      await persistNotificationReadMarker(timeline, marker);
+      useNotificationUnreadStore().refreshAfterRead(userId);
+      await persistNotificationReadMarker(timeline, marker, userId, instanceId);
       return true;
     } catch (error) {
       store.$state.errors.push({
@@ -453,33 +516,36 @@ export const useTimelineStore = defineStore("timeline", () => {
   const markCurrentNotificationsAsRead = async () => {
     const timeline = getCurrentTimeline();
     if (!timeline || !isNotificationChannel(timeline.channel)) return false;
-    const pending = notificationReadTasks.get(timeline.id);
+    const key = JSON.stringify([timeline.id, timeline.userId, currentUser.value?.instanceId]);
+    const pending = notificationReadTasks.get(key);
     if (pending) return pending;
     const task = markCurrentNotificationsAsReadInternal(timeline).finally(() => {
-      notificationReadTasks.delete(timeline.id);
+      notificationReadTasks.delete(key);
     });
-    notificationReadTasks.set(timeline.id, task);
+    notificationReadTasks.set(key, task);
     return task;
   };
 
-  const fetchInitialPosts = async () => {
+  /** Only the latest request for this timeline may commit its list and pagination position. */
+  const fetchInitialPosts = async (): Promise<void> => {
     const target = current.value;
     const instance = currentInstance.value;
     if (!target || !currentUser.value || !instance) {
       throw new Error("ユーザーが見つかりませんでした");
     }
+    if (timelineSettingError(target)) return;
     const providers = { bluesky: blueskyStore, misskey: misskeyStore, mastodon: mastodonStore };
     const context = captureTimelineRequest(store, {
       get current() {
         return current.value;
       },
     });
-    const request = Symbol();
+    const request = { liveNotifications: new Set<string>() };
     initialRequests.set(target, request);
     const isCurrent = () => context.isCurrent() && initialRequests.get(target) === request;
 
     try {
-      const loaded = await providers[instance.type].fetchPosts();
+      const loaded = await providers[instance.type].fetchPosts(() => initialRequests.get(target) === request);
       if (loaded !== undefined && isCurrent()) {
         target.initialLoadState = loaded ? "ready" : "error";
       }
@@ -488,17 +554,29 @@ export const useTimelineStore = defineStore("timeline", () => {
       target.initialLoadState = "error";
       store.errors.push({ message: `${instance.name}のタイムラインを取得できませんでした` });
       console.error("Failed to load timeline", error);
+    } finally {
+      if (initialRequests.get(target) === request) {
+        initialRequests.delete(target);
+        if (pendingNotificationRefresh.delete(target) && context.isCurrent()) await fetchInitialPosts();
+      }
     }
   };
 
-  // misskey, mastotodon
+  /** A notification refresh or an empty timeline needs the first page, not a post cursor. */
   const fetchDiffPosts = async () => {
-    if (store.timelines[currentIndex.value]?.posts?.length === 0) return;
     if (!current.value || !currentUser.value || !currentInstance.value) {
       throw new Error("ユーザーが見つかりませんでした");
     }
 
     const instanceType = currentInstance.value.type;
+    if (instanceType !== "bluesky" && (isCurrentNotificationTimeline.value || !newestServerPostId())) {
+      if (initialRequests.has(current.value)) {
+        if (isCurrentNotificationTimeline.value) pendingNotificationRefresh.add(current.value);
+      } else {
+        await fetchInitialPosts();
+      }
+      return;
+    }
     switch (instanceType) {
       case "bluesky":
         // Blueskyは差分取得に対応していない
@@ -518,19 +596,42 @@ export const useTimelineStore = defineStore("timeline", () => {
     await saveTimeline(timeline.id, async () => {
       const latest = store.timelines.find((item) => item.id === timeline.id);
       if (!latest) return;
-      await ipcInvoke("db:set-timeline", {
-        ...toPersistedTimeline(timeline),
-        lastReadNotificationId: latest.lastReadNotificationId,
-        lastReadNotificationAt: latest.lastReadNotificationAt,
-      });
+      const saved = toPersistedTimeline(timeline);
+      if (latest.userId === timeline.userId) {
+        saved.lastReadNotificationId = latest.lastReadNotificationId;
+        saved.lastReadNotificationAt = latest.lastReadNotificationAt;
+      } else {
+        delete saved.lastReadNotificationId;
+        delete saved.lastReadNotificationAt;
+        delete saved.lastReadId;
+        delete saved.lastReadAt;
+      }
+      await ipcInvoke("db:set-timeline", saved);
+      await store.initTimelines();
     });
-    await store.initTimelines();
   };
 
   const createTimeline = async (timeline: Omit<Timeline, "id">) => {
     const saved = await ipcInvoke("db:set-timeline", timeline);
     store.timelines.push(toTimelineStore(saved));
     return saved.id;
+  };
+
+  /** Add a home timeline for the chosen account, selecting the first row at creation. */
+  const createHomeTimeline = async (userId: string) => {
+    const user = store.users.find((item) => item.id === userId);
+    const instance = store.instances.find((item) => item.id === user?.instanceId);
+    if (!user || !instance) {
+      throw new Error("追加先のアカウントを確認できませんでした");
+    }
+
+    return createTimeline({
+      userId: user.id,
+      channel: defaultChannelNameFromType(instance.type),
+      options: {},
+      updateInterval: 60_000,
+      available: store.timelines.length === 0,
+    });
   };
 
   /**
@@ -559,9 +660,7 @@ export const useTimelineStore = defineStore("timeline", () => {
     }
 
     if (!store.$state.timelines.some((timeline) => timeline.available)) {
-      store.$state.timelines[0].available = true;
-      await persistTimeline(store.$state.timelines[0]);
-      await store.initTimelines();
+      await changeActiveTimeline(0);
     }
   };
 
@@ -586,19 +685,21 @@ export const useTimelineStore = defineStore("timeline", () => {
     await normalizeTimelinesAfterDeletion();
   };
 
+  /** Keep the previous feed live until the entire selection has been committed. */
   const changeActiveTimeline = async (index: number) => {
-    if (lastReadSaveTimer) {
-      clearTimeout(lastReadSaveTimer);
-      lastReadSaveTimer = undefined;
-    }
-    if (!store.timelines[index] || store.timelines[index].available) return;
-
-    store.$state.timelines.forEach((timeline, i) => {
-      timeline.available = i === index;
+    const id = store.timelines[index]?.id;
+    if (!id) return;
+    const task = selectionTask.then(async () => {
+      if (current.value?.id === id || !store.timelines.some((item) => item.id === id)) return;
+      await ipcInvoke("db:select-timeline", { id });
+      if (!store.timelines.some((item) => item.id === id)) return;
+      store.timelines = store.timelines.map((timeline) =>
+        toTimelineStore({ ...toPersistedTimeline(timeline), available: timeline.id === id }),
+      );
     });
-
-    await Promise.all(store.$state.timelines.map(persistTimeline));
-    await store.initTimelines();
+    // A rejected write must not prevent the next selection or retry.
+    selectionTask = task.catch(() => {});
+    await task;
   };
 
   const addNewPost = (post: DotEPost) => {
@@ -653,11 +754,12 @@ export const useTimelineStore = defineStore("timeline", () => {
   const addNewNotification = <T extends MisskeyEntities.Notification | MastodonNotification | BlueskyNotification>(
     notification: T,
   ) => {
-    if (!store.timelines[currentIndex.value]?.notifications) return;
-    store.timelines[currentIndex.value].notifications = [
-      notification,
-      ...store.timelines[currentIndex.value].notifications,
-    ] as MisskeyEntities.Notification[] | MastodonNotification[] | BlueskyNotification[];
+    const timeline = current.value;
+    if (!timeline || !isNotificationChannel(timeline.channel)) return;
+    const id = resolveNotificationId(notification);
+    if (!id || timeline.notifications.some((item) => resolveNotificationId(item) === id)) return;
+    initialRequests.get(timeline)?.liveNotifications.add(id);
+    timeline.notifications = [notification, ...timeline.notifications] as TimelineStore["notifications"];
   };
 
   const addMorePosts = (posts: DotEPost[]) => {
@@ -670,18 +772,13 @@ export const useTimelineStore = defineStore("timeline", () => {
   const addMoreNotifications = (
     notifications: MisskeyEntities.Notification[] | MastodonNotification[] | BlueskyNotification[],
   ) => {
-    if (!store.timelines[currentIndex.value]?.notifications) return;
-    store.timelines[currentIndex.value].notifications = [
-      ...store.timelines[currentIndex.value].notifications,
-      ...notifications,
-    ] as MisskeyEntities.Notification[] | MastodonNotification[] | BlueskyNotification[];
+    const timeline = current.value;
+    if (timeline) timeline.notifications = uniqueNotifications([...timeline.notifications, ...notifications]);
   };
 
   const isTimelineAvailable = computed(() => {
-    if (!current.value) return false;
-    if (!current.value?.userId || !current.value?.channel || !current.value?.available) return false;
-    if (current.value?.channel === "misskey:channel" && !current.value?.options?.channelId) return false;
-    return true;
+    if (!current.value?.channel || !currentUser.value || !currentInstance.value) return false;
+    return !timelineSettingError(current.value);
   });
 
   return {
@@ -697,6 +794,7 @@ export const useTimelineStore = defineStore("timeline", () => {
     fetchDiffPosts,
     updateTimeline,
     createTimeline,
+    createHomeTimeline,
     changeActiveTimeline,
     addNewPost,
     updatePost,
@@ -709,6 +807,7 @@ export const useTimelineStore = defineStore("timeline", () => {
     newestServerPostId,
     mergeFetchedPosts,
     setNotifications,
+    mergeNotificationPage,
     setMastodonNotificationReadMarker,
     setLastReadId,
     startReadmore,

@@ -2,7 +2,8 @@ import { safeStorage } from "electron";
 import Store, { Schema, type Options as StoreOptions } from "electron-store";
 import { nanoid } from "nanoid/non-secure";
 import type { NodeSavedSession } from "@atproto/oauth-client-node";
-import type { Instance, Timeline, User, Settings, InstanceType } from "../shared/types/store";
+import type { Instance, Timeline, User, UserWrite, Settings, InstanceType } from "../shared/types/store";
+import type { MisskeyRegistration } from "../shared/misskey-account";
 import { BLUESKY_CLIENT_ID, BLUESKY_SCOPE } from "../shared/bluesky-oauth";
 import { APP_LOOPBACK_REDIRECT_URI, BLUESKY_CUSTOM_REDIRECT_URI } from "./oauth/constants";
 
@@ -148,6 +149,15 @@ const schema: Schema<StoreSchema> = {
         token: { type: "string" },
         refreshToken: { type: "string" },
         avatarUrl: { type: "string" },
+        misskey: {
+          type: "object",
+          properties: {
+            id: { type: "string", minLength: 1 },
+            username: { type: "string", minLength: 1 },
+            name: { type: ["string", "null"] },
+          },
+          required: ["id", "username", "name"],
+        },
         blueskySession: { type: "object" },
       },
       required: ["id", "instanceId", "name", "token", "avatarUrl"],
@@ -260,53 +270,47 @@ export const getTimelineAll = () => {
   return store.get("timelines");
 };
 
+/** Select exactly one existing timeline in a single write, leaving read positions intact. */
+export const selectTimeline = (id: string) => {
+  const timelines = store.get("timelines");
+  if (!id || timelines.filter((item) => item.id === id).length !== 1) throw new Error("Unknown timeline");
+  store.set(
+    "timelines",
+    timelines.map((item) => ({ ...item, available: item.id === id })),
+  );
+};
+
+/** Edit settings and read markers without overwriting a more recent selection. */
 export const setTimeline = (data: Timeline) => {
   if (!data.userId) throw new Error("userId is required");
   if (!data.channel) throw new Error("channel is required");
   if (!data.options) throw new Error("options is required");
 
+  const timelines = store.get("timelines");
   if (data.id) {
+    const previous = timelines.find((item) => item.id === data.id);
+    if (!previous) throw new Error("Unknown timeline");
+    const saved = { ...data, available: previous.available };
     store.set(
       "timelines",
-      store.get("timelines").map((timeline) => {
-        if (timeline.id === data.id) {
-          return data;
-        } else {
-          return timeline;
-        }
-      }),
+      timelines.map((item) => (item.id === data.id ? saved : item)),
     );
-    return data;
-  } else {
-    const newTimeline = {
-      ...data,
-      id: nanoid(),
-    };
-    store.set("timelines", [...store.get("timelines"), newTimeline]);
-    return newTimeline;
+    return saved;
   }
+  const saved = { ...data, id: nanoid(), available: timelines.length === 0 };
+  store.set("timelines", [...timelines, saved]);
+  return saved;
 };
 
+/** Remove the timeline and keep a valid selection in the same write. */
 export const deleteTimeline = (id: string) => {
   if (!id) throw new Error("id is required");
 
-  store.set(
-    "timelines",
-    store.get("timelines").filter((timeline) => timeline.id !== id),
-  );
-
-  const newTimelines = store.get("timelines");
-
-  // availableが存在しない場合は、先頭のTimelineをavailableにする
-  if (newTimelines.length > 0 && !newTimelines.some((timeline) => timeline.available)) {
-    store.set("timelines", [
-      {
-        ...newTimelines[0],
-        available: true,
-      },
-      ...newTimelines.slice(1),
-    ]);
+  const remaining = store.get("timelines").filter((timeline) => timeline.id !== id);
+  if (remaining.length && !remaining.some((timeline) => timeline.available)) {
+    remaining[0] = { ...remaining[0], available: true };
   }
+  store.set("timelines", remaining);
 };
 
 // Instance
@@ -441,52 +445,72 @@ export const getUser = async (userId: string, instanceId: string) => {
   if (user) return readUser(user);
 };
 
-export const upsertUser = (user: {
-  id?: string;
-  instanceId: string;
-  name: string;
-  token: string;
-  avatarUrl: string;
-  blueskySession?: User["blueskySession"];
-}) => {
-  const encryptedToken = safeStorage.encryptString(user.token).toString("base64");
-
-  if (user.id) {
-    const currentUser = store.get("users").find((user) => user.instanceId === user.instanceId);
-    if (!currentUser) throw new Error("User is not found");
-    const { id, token, ...newUserData } = user;
+/** Save only the requested account and preserve its encrypted token during profile migration. */
+export const upsertUser = (input: UserWrite) => {
+  const users = store.get("users");
+  const token = input.token === undefined ? undefined : safeStorage.encryptString(input.token).toString("base64");
+  if ("id" in input) {
+    const current = users.find((user) => user.id === input.id);
+    if (!current || (input.instanceId !== undefined && input.instanceId !== current.instanceId)) {
+      throw new Error("更新対象のアカウントが見つかりません");
+    }
+    if (input.misskey && current.misskey && input.misskey.id !== current.misskey.id) {
+      throw new Error("Misskeyのアカウントが一致しません");
+    }
+    const updated = { ...current, ...input, token: token ?? current.token };
     store.set(
       "users",
-      store.get("users").map((user) => {
-        if (user.id === currentUser.id) {
-          return {
-            ...currentUser,
-            ...newUserData,
-            token: encryptedToken,
-          };
-        } else {
-          return user;
-        }
-      }),
+      users.map((user) => (user.id === input.id ? updated : user)),
     );
-    return {
-      ...currentUser,
-      ...newUserData,
-      token: encryptedToken,
-      ...(user.blueskySession ? { blueskySession: user.blueskySession } : {}),
-    };
-  } else {
-    const newUser = {
-      id: nanoid(),
-      instanceId: user.instanceId,
-      name: user.name,
-      token: encryptedToken,
-      avatarUrl: user.avatarUrl,
-      ...(user.blueskySession ? { blueskySession: user.blueskySession } : {}),
-    };
-    store.set("users", [...store.get("users"), newUser]);
-    return newUser;
+    return updated;
   }
+  if (token === undefined) throw new Error("認証情報がありません");
+  const created = { ...input, id: nanoid(), token };
+  store.set("users", [...users, created]);
+  return created;
+};
+
+/** Commit the Misskey server, account and first home timeline together. Retrying keeps the local ID. */
+export const registerMisskey = (input: MisskeyRegistration): string => {
+  const { instanceUrl, misskey, avatarUrl, token } = input;
+  if (!token?.trim() || !misskey?.id || !misskey.username) throw new Error("Misskeyの認証情報が不足しています");
+  const instances = store.get("instances");
+  const users = store.get("users");
+  const timelines = store.get("timelines");
+  const existing = instances.find((item) => item.type === "misskey" && item.url === instanceUrl);
+  const instance = existing ?? {
+    id: nanoid(),
+    type: "misskey" as const,
+    url: instanceUrl,
+    name: input.instance.name,
+    iconUrl: input.instance.iconUrl,
+  };
+  const previous = users.find((user) => user.instanceId === instance.id && user.misskey?.id === misskey.id);
+  const account: User = {
+    id: previous?.id ?? nanoid(),
+    instanceId: instance.id,
+    name: input.name,
+    misskey,
+    avatarUrl,
+    token: safeStorage.encryptString(token).toString("base64"),
+  };
+  store.set({
+    instances: existing ? instances : [...instances, instance],
+    users: previous ? users.map((user) => (user.id === previous.id ? account : user)) : [...users, account],
+    timelines: timelines.length
+      ? timelines
+      : [
+          {
+            id: nanoid(),
+            userId: account.id,
+            channel: "misskey:homeTimeline",
+            options: {},
+            available: true,
+            updateInterval: 60_000,
+          },
+        ],
+  });
+  return account.id;
 };
 
 type PersistedBlueskySession = NodeSavedSession & {

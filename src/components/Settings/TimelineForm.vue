@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { timelineSettingError } from "@/utils/timelineSettings";
+import { defaultChannelNameFromType } from "@/utils/dote";
 import { useStore } from "@/store";
 import { Icon } from "@iconify/vue";
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import type { MisskeyChannel, MisskeyEntities } from "@shared/types/misskey";
-import type { ChannelName, InstanceType, Timeline } from "@shared/types/store";
+import type { ChannelName, Timeline } from "@shared/types/store";
 import { ElInput, ElSelect, ElOption } from "element-plus";
 import { useInstanceStore } from "@/store/instance";
 import { MastodonListItem } from "@/types/mastodon";
@@ -141,6 +143,7 @@ const searchQuery = ref(props.timeline.options?.query ?? "");
 const searchSort = ref<BlueskySearchSort>(props.timeline.options?.searchSort ?? "latest");
 const editingFeed = ref(false);
 
+const missingSetting = computed(() => timelineSettingError(props.timeline));
 const accountOptions = computed(() =>
   store.users.map((user) => ({
     label:
@@ -180,21 +183,10 @@ const clearOptionValues = () => {
   editingFeed.value = false;
 };
 
-const getDefeaultChannel = (instanceType: InstanceType) => {
-  switch (instanceType) {
-    case "misskey":
-      return "misskey:homeTimeline";
-    case "mastodon":
-      return "mastodon:homeTimeline";
-    case "bluesky":
-      return "bluesky:homeTimeline";
-  }
-};
-
 const onChangeUser = async (userId: string) => {
   const instance = instanceStore.findInstanceByUserId(userId);
   if (!instance) return;
-  const defaultChannel = getDefeaultChannel(instance.type);
+  const defaultChannel = defaultChannelNameFromType(instance.type);
   clearOptionValues();
   emit("updateTimeline", {
     ...props.timeline,
@@ -269,31 +261,34 @@ const applyBlueskyFeed = async (feed: BlueskyFeedEntry) => {
   editingFeed.value = false;
 };
 
-const fetchSelectionsFromChannel = async (channel: ChannelName) => {
-  if (channel === "misskey:channel") {
-    followedMisskeyChannels.value = await misskeyStore.getFollowedChannels();
-  }
-  if (channel === "misskey:antenna") {
-    myMisskeyAntennas.value = await misskeyStore.getMyAntennas();
-  }
-  if (channel === "misskey:userList") {
-    myMisskeyUserLists.value = await misskeyStore.getUserLists();
-  }
-  if (channel === "mastodon:list") {
-    myMastodonList.value = await mastodonStore.getList();
-  }
-};
-
+// A selection belongs to one row and one account. Ignore late replies after either changes.
 watch(
-  () => props.timeline.channel,
-  (channel) => {
-    fetchSelectionsFromChannel(channel);
+  [() => props.timeline.userId, () => props.timeline.channel],
+  async ([userId, channel], _, onCleanup) => {
+    let cancelled = false;
+    onCleanup(() => {
+      cancelled = true;
+    });
+    followedMisskeyChannels.value = [];
+    myMisskeyAntennas.value = [];
+    myMisskeyUserLists.value = [];
+    myMastodonList.value = [];
+    if (channel === "misskey:channel") {
+      const items = await misskeyStore.getFollowedChannels(userId);
+      if (!cancelled) followedMisskeyChannels.value = items;
+    } else if (channel === "misskey:antenna") {
+      const items = await misskeyStore.getMyAntennas(userId);
+      if (!cancelled) myMisskeyAntennas.value = items;
+    } else if (channel === "misskey:userList") {
+      const items = await misskeyStore.getUserLists(userId);
+      if (!cancelled) myMisskeyUserLists.value = items;
+    } else if (channel === "mastodon:list") {
+      const items = await mastodonStore.getList(userId);
+      if (!cancelled) myMastodonList.value = items;
+    }
   },
+  { immediate: true },
 );
-
-onMounted(() => {
-  fetchSelectionsFromChannel(props.timeline.channel);
-});
 </script>
 
 <template>
@@ -304,7 +299,7 @@ onMounted(() => {
         <span class="label">アカウント</span>
       </div>
       <div class="actions for-select">
-        <ElSelect v-model="props.timeline.userId" size="small" aria-label="アカウント" @change="onChangeUser">
+        <ElSelect :model-value="props.timeline.userId" size="small" aria-label="アカウント" @change="onChangeUser">
           <ElOption
             v-for="account in accountOptions"
             :key="account.value"
@@ -320,7 +315,7 @@ onMounted(() => {
         <span class="label">チャンネル</span>
       </div>
       <div class="actions for-select">
-        <ElSelect v-model="props.timeline.channel" size="small" aria-label="チャンネル" @change="onChangeStream">
+        <ElSelect :model-value="props.timeline.channel" size="small" aria-label="チャンネル" @change="onChangeStream">
           <ElOption
             v-for="option in streamOptions(timeline)"
             :key="option.value"
@@ -446,6 +441,7 @@ onMounted(() => {
         <ElInput size="small" placeholder="#" v-model="tag" @change="onChangeHashtag" />
       </div>
     </div>
+    <p v-if="missingSetting" role="status">{{ missingSetting }}</p>
   </div>
 </template>
 

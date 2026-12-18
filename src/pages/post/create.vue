@@ -28,6 +28,7 @@ import {
   type PostRequest,
 } from "@shared/types/postDraft";
 import type { ApiInvokeResult } from "@shared/types/ipc";
+import { mastodonVisibilities, type MastodonVisibility } from "@shared/types/mastodon";
 import { normalizeBlueskyPostLanguages } from "@shared/bluesky-post-languages";
 import { createMisskeyPollDraft, normalizeMisskeyPoll } from "@shared/misskey-poll";
 import MisskeyPollEditor from "@/components/misskey/MisskeyPollEditor.vue";
@@ -196,7 +197,9 @@ const misskeyNoExtractMentions = ref(false);
 const misskeyNoExtractHashtags = ref(false);
 const misskeyNoExtractEmojis = ref(false);
 const misskeyNoExtractLinks = ref(false);
-const mastodonVisibility = ref<"public" | "unlisted" | "private" | "direct" | "">("");
+const mastodonVisibility = ref<MastodonVisibility | "">("");
+const mastodonAccountPrivacy = ref<MastodonVisibility>();
+const retryBlockedReason = ref<string>();
 const mastodonSensitive = ref(false);
 const mastodonLanguage = ref("");
 const mastodonLanguageError = ref("");
@@ -248,11 +251,78 @@ const misskeyReplyTarget = computed(() => {
   return props.data.post as MisskeyNoteType | null;
 });
 
+/** Direct replies are addressed only to the displayed author, including after draft restore. */
+const isSpecifiedReply = computed(() => misskeyReplyTarget.value?.visibility === "specified");
+const specifiedRecipient = computed(() => {
+  const note = misskeyReplyTarget.value;
+  if (!isSpecifiedReply.value || !note?.userId || note.user?.id !== note.userId || !note.user.username) return;
+  return { id: note.userId, account: "@" + note.user.username + (note.user.host ? "@" + note.user.host : "") };
+});
+
 const mastodonReplyTarget = computed(() => {
   if (!isReplyMode.value) return null;
   if (state.instance?.type !== "mastodon") return null;
   return props.data.post as MastodonTootType | null;
 });
+
+const audienceNames: Record<MastodonVisibility, string> = {
+  public: "公開",
+  unlisted: "未収載",
+  private: "フォロワーのみ",
+  direct: "メンションした相手のみ",
+};
+const isMastodonReply = computed(() => isReplyMode.value && state.instance?.type === "mastodon");
+const replyRecipient = computed(() => {
+  const acct = mastodonReplyTarget.value?.account?.acct;
+  return acct ? `@${acct}` : "返信相手";
+});
+const parentVisibility = computed(() =>
+  mastodonVisibilities.find((value) => value === mastodonReplyTarget.value?.visibility),
+);
+const needsReplyAudience = computed(() => isMastodonReply.value && parentVisibility.value !== "public");
+
+/** Only an unlisted parent needs a lookup: Mastodon account defaults stop at followers-only. */
+const loadReplyPrivacy = async (operation: ComposerOperation) => {
+  if (parentVisibility.value !== "unlisted" || !operation.user?.token || !operation.instance?.url) return;
+  try {
+    const result = await invokeComposerApi(operation, {
+      method: "mastodon:getAccount",
+      instanceUrl: operation.instance.url,
+      token: operation.user.token,
+    });
+    if (result.ok && isCurrentOperation(operation)) {
+      mastodonAccountPrivacy.value = mastodonVisibilities.find((value) => value === result.data?.source?.privacy);
+    }
+  } catch {
+    // An explicit selection is required if the default is unavailable.
+  }
+};
+
+/** Keep automatic choices out of saved user preferences and resolve old drafts with an empty selection. */
+const replyAudience = computed(() => {
+  const parent = parentVisibility.value;
+  if (parent === "private" || parent === "direct") return parent;
+  if (parent !== "unlisted" || !mastodonAccountPrivacy.value) return "";
+  return mastodonAccountPrivacy.value === "public" ? parent : mastodonAccountPrivacy.value;
+});
+const selectedAudience = computed<MastodonVisibility | "">({
+  get: () => (retryBlockedReason.value ? "" : mastodonVisibility.value || replyAudience.value),
+  set: (value) => {
+    mastodonVisibility.value = value;
+  },
+});
+
+/** Require a deliberate decision when the reply would have a broader audience. */
+const confirmReplyAudience = () => {
+  const target = mastodonReplyTarget.value;
+  const limit = replyAudience.value || parentVisibility.value;
+  const choice = selectedAudience.value;
+  if (!target || !limit || !choice || mastodonVisibilities.indexOf(choice) >= mastodonVisibilities.indexOf(limit))
+    return true;
+  return window.confirm(
+    `${replyRecipient.value} への返信の公開範囲を「${audienceNames[limit]}」から「${audienceNames[choice]}」に広げて送信しますか？`,
+  );
+};
 
 const blueskyReplyTarget = computed(() => {
   if (!isReplyMode.value) return null;
@@ -574,7 +644,8 @@ const draft = usePostDraft({
       },
     };
   },
-  restore: ({ content, platform }) => {
+  restore: ({ content, platform, retryBlockedReason: blockedReason }) => {
+    retryBlockedReason.value = blockedReason;
     const { misskey, mastodon } = content;
     text.value = content.text;
     textCw.value = content.cw;
@@ -662,8 +733,11 @@ const canSubmit = computed(() => {
   ) {
     return false;
   }
+  if (isSpecifiedReply.value && (!specifiedRecipient.value || replyToId.value !== misskeyReplyTarget.value?.id))
+    return false;
   if (draftStatus.value === "unposted") return true;
   if (isUnresolved.value || (isReplyMode.value && !draftContext.value)) return false;
+  if (needsReplyAudience.value && !selectedAudience.value) return false;
   if (hasUploadingAttachments.value || missingAttachments.value) return false;
   if (hasFailedAttachments.value && draftStatus.value !== "failed") return false;
 
@@ -754,6 +828,7 @@ const clearAttachments = () => {
  * Reset composer-local state when the post window is opened for a new payload.
  */
 const resetComposerState = () => {
+  retryBlockedReason.value = undefined;
   text.value = "";
   textCw.value = "";
   state.post.error = "";
@@ -1255,9 +1330,13 @@ const retryAttachment = async (id: string) => {
   await uploadMastodonMedia(item);
 };
 
+/** A user can add another attachment while a previous draft revision is being written. */
 const flushDraft = async () => {
-  while (attachmentReads.size) await Promise.allSettled(attachmentReads);
-  return draft.flush();
+  do {
+    while (attachmentReads.size) await Promise.allSettled(attachmentReads);
+    if (!(await draft.flush())) return false;
+  } while (attachmentReads.size);
+  return true;
 };
 
 const applyPostResult = (result: PostDraftResult, operation: ComposerOperation) => {
@@ -1298,6 +1377,7 @@ const markPreparationFailure = async (operation: ComposerOperation, failure: Pos
 };
 
 const retryUnresolvedPost = async () => {
+  if (retryBlockedReason.value || !confirmReplyAudience()) return;
   const context = draftContext.value;
   const revision = draft.version.value;
   if (!context || !revision || state.post.isSending || checkingResult.value) return;
@@ -1335,7 +1415,7 @@ const checkPostResult = async () => {
 const openAccountPage = () => {
   const { user, instance } = state;
   if (!user || !instance) return;
-  const handle = encodeURIComponent(user.name.replace(/^@/, ""));
+  const handle = encodeURIComponent((user.misskey?.username ?? user.name).replace(/^@/, ""));
   ipcSend("open-url", { url: new URL("/@" + handle, instance.url).href });
 };
 
@@ -1398,7 +1478,11 @@ const postToMisskey = async (operation: ComposerOperation) => {
   const request = {
     text: text.value || null,
     cw: textCw.value || null,
-    ...(misskeyVisibility.value ? { visibility: misskeyVisibility.value } : {}),
+    ...(specifiedRecipient.value
+      ? { visibility: "specified", visibleUserIds: [specifiedRecipient.value.id] }
+      : misskeyVisibility.value
+        ? { visibility: misskeyVisibility.value }
+        : {}),
     localOnly: misskeyLocalOnly.value,
     noExtractMentions: misskeyNoExtractMentions.value,
     noExtractHashtags: misskeyNoExtractHashtags.value,
@@ -1458,7 +1542,7 @@ const postToMastodon = async (operation: ComposerOperation) => {
     ...(replyToId.value ? { inReplyToId: replyToId.value } : {}),
     sensitive: mastodonSensitive.value,
     spoilerText: textCw.value,
-    ...(mastodonVisibility.value ? { visibility: mastodonVisibility.value } : {}),
+    ...(selectedAudience.value ? { visibility: selectedAudience.value } : {}),
     ...(mastodonLanguage.value.trim() ? { language: mastodonLanguage.value.trim().toLowerCase() } : {}),
   };
   if (!(await uploadMastodonAttachments(operation))) return markPreparationFailure(operation, "media");
@@ -1611,6 +1695,7 @@ const validateBlueskyLanguages = (): boolean => {
 const submit = async () => {
   if (!canSubmit.value) return;
   if (draftStatus.value === "unposted") return retryUnresolvedPost();
+  if (!confirmReplyAudience()) return;
   if (state.instance?.type === "mastodon" && !isBoostMode.value && !validateMastodonLanguage()) {
     showMastodonOptions.value = true;
     await nextTick();
@@ -1734,11 +1819,13 @@ const preparePostPayload = async () => {
   checkingResult.value = false;
   resetComposerState();
   pendingAttachmentReads.value = 0;
+  mastodonAccountPrivacy.value = undefined;
   state.user = undefined;
   state.instance = undefined;
   state.timeline = undefined;
   await loadPostContext();
   if (disposed || generation !== composerGeneration) return;
+  if (isMastodonReply.value) void loadReplyPrivacy(captureComposerOperation());
   await draft.load(draftContext.value);
   if (disposed || generation !== composerGeneration || isFormLocked.value) return;
   await focusPostTextInput();
@@ -1801,15 +1888,25 @@ usePostSubmitShortcut({
           ref="textInputRef"
           :disabled="isBoostMode || isFormLocked"
         />
+        <div v-if="isSpecifiedReply" role="status">
+          <span v-if="specifiedRecipient && replyToId === misskeyReplyTarget?.id"
+            >宛先指定　{{ specifiedRecipient.account }} のみに返信します</span
+          >
+          <span v-else>返信先を確認できません。元の投稿を開き直してください。</span>
+        </div>
         <label class="mastodon-visibility" v-if="!isBoostMode && state.instance?.type === 'mastodon'">
           <span>公開範囲</span>
-          <select class="nn-select" v-model="mastodonVisibility" name="visibility" :disabled="isFormLocked">
-            <option value="">サーバー設定に従う</option>
-            <option value="public">公開</option>
-            <option value="unlisted">未収載</option>
-            <option value="private">フォロワーのみ</option>
-            <option value="direct">メンションした相手のみ</option>
+          <select class="nn-select" v-model="selectedAudience" name="visibility" :disabled="isFormLocked">
+            <option v-if="retryBlockedReason" value="" disabled>送信時は未指定</option>
+            <option v-else-if="!needsReplyAudience" value="">サーバー設定に従う</option>
+            <option v-else-if="!selectedAudience" value="" disabled>公開範囲を選択してください</option>
+            <option v-for="value in mastodonVisibilities" :key="value" :value="value">
+              {{ audienceNames[value] }}
+            </option>
           </select>
+          <span v-if="isMastodonReply && selectedAudience === 'direct'">
+            本文で {{ replyRecipient }} をメンションしてください。ほかにメンションした相手にも届きます。
+          </span>
         </label>
         <div class="post-tools" v-if="!isBoostMode && (canUseEmojiPicker || canUseMisskeyOptions || canUseAttachments)">
           <button
@@ -1947,6 +2044,7 @@ usePostSubmitShortcut({
         <DoteAlert v-if="isUnresolved && !state.post.isSending" class="post-feedback" type="warning">
           <div class="recovery-panel">
             <strong role="status">{{ unknownStatusLabel }}</strong>
+            <div v-if="retryBlockedReason" role="alert">{{ retryBlockedReason }}</div>
             <div v-if="state.post.error" role="alert">{{ state.post.error }}</div>
             <div class="recovery-actions">
               <button
@@ -1962,7 +2060,12 @@ usePostSubmitShortcut({
                 <button class="nn-button size-small tool-button" type="button" @click="openAccountPage">
                   投稿先で確認
                 </button>
-                <button class="nn-button size-small tool-button" type="button" @click="confirmRecovery = 'retry'">
+                <button
+                  v-if="!retryBlockedReason"
+                  class="nn-button size-small tool-button"
+                  type="button"
+                  @click="confirmRecovery = 'retry'"
+                >
                   未投稿を確認して再送
                 </button>
               </template>
@@ -2034,7 +2137,7 @@ usePostSubmitShortcut({
           <span class="error" id="bluesky-language-error" role="alert">{{ blueskyLanguageError }}</span>
         </div>
         <div class="misskey-options" v-if="!isBoostMode && canUseMisskeyOptions && showMisskeyOptions">
-          <div class="misskey-options-row">
+          <div v-if="!isSpecifiedReply" class="misskey-options-row">
             <label class="nn-label">公開範囲</label>
             <select class="nn-select" v-model="misskeyVisibility" :disabled="isFormLocked">
               <option :value="null">default</option>

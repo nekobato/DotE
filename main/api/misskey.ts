@@ -139,31 +139,37 @@ export const misskeyGetTimelineHome = async ({
   });
 };
 
-export const misskeyGetTimelineLocal = async ({
-  instanceUrl,
-  token,
-  sinceId,
-  untilId,
-  limit,
-}: {
-  instanceUrl: string;
-  token: string;
-  sinceId?: string;
-  untilId?: string;
-  limit: number;
-}) => {
-  const url = new URL(`/api/notes/local-timeline`, instanceUrl).toString();
-  return requestJson(url, {
-    method: "POST",
-    headers: baseHeader,
-    body: JSON.stringify({
-      i: token,
-      sinceId,
-      untilId,
-      limit,
-    }),
-  });
-};
+/** Fetch a local or social timeline, including older pages and changes since a note. */
+const getMisskeyPublicTimeline =
+  (path: "local-timeline" | "hybrid-timeline") =>
+  async ({
+    instanceUrl,
+    token,
+    sinceId,
+    untilId,
+    limit,
+  }: {
+    instanceUrl: string;
+    token: string;
+    sinceId?: string;
+    untilId?: string;
+    limit: number;
+  }) => {
+    const url = new URL(`/api/notes/${path}`, instanceUrl).toString();
+    return requestJson(url, {
+      method: "POST",
+      headers: baseHeader,
+      body: JSON.stringify({
+        i: token,
+        sinceId,
+        untilId,
+        limit,
+      }),
+    });
+  };
+
+export const misskeyGetTimelineLocal = getMisskeyPublicTimeline("local-timeline");
+export const misskeyGetTimelineSocial = getMisskeyPublicTimeline("hybrid-timeline");
 
 export const misskeyGetTimelineGlobal = async ({
   instanceUrl,
@@ -476,6 +482,7 @@ export const misskeyCreateNote = async ({
   text,
   cw,
   visibility,
+  visibleUserIds,
   localOnly,
   noExtractMentions,
   noExtractHashtags,
@@ -492,6 +499,7 @@ export const misskeyCreateNote = async ({
   text: string | null;
   cw: string | null;
   visibility?: string;
+  visibleUserIds?: string[];
   localOnly?: boolean;
   noExtractMentions?: boolean;
   noExtractHashtags?: boolean;
@@ -513,6 +521,7 @@ export const misskeyCreateNote = async ({
       text,
       cw,
       visibility,
+      visibleUserIds,
       localOnly,
       noExtractMentions,
       noExtractHashtags,

@@ -3,6 +3,7 @@ import { createPinia, setActivePinia } from "pinia";
 import { effectScope, ref, type EffectScope } from "vue";
 import { useStream } from "@/composables/useStream";
 import type { MisskeyNote } from "@shared/types/misskey";
+import type { MisskeyReaction } from "@shared/types/ipc";
 import type { InstanceStore } from "@shared/types/store";
 import { useStore } from ".";
 import { useMisskeyStore } from "./misskey";
@@ -101,7 +102,7 @@ const cases: [string, Partial<MisskeyNote>, string][] = [
 describe("Misskey reaction API targets for Renotes and quotes", () => {
   it.each(cases)("creates a reaction on the displayed %s", async (_label, content, targetId) => {
     const { root, store, post } = setup(content);
-    expect(await store.createMyReaction(post.id, "👍")).toBe(true);
+    expect(await store.toggleMyReaction({ ...owner, postId: post.id, reaction: "👍" })).toBe(true);
     expect(invoke).toHaveBeenCalledExactlyOnceWith("api", {
       method: "misskey:createReaction",
       instanceUrl: "https://misskey.example",
@@ -120,7 +121,7 @@ describe("Misskey reaction API targets for Renotes and quotes", () => {
 
   it.each(cases)("deletes a reaction from the displayed %s", async (_label, content, targetId) => {
     const { store, post } = setup(content, true);
-    expect(await store.deleteMyReaction(post.id)).toBe(true);
+    expect(await store.toggleMyReaction({ ...owner, postId: post.id, reaction: "👍" })).toBe(true);
     expect(invoke).toHaveBeenCalledExactlyOnceWith("api", {
       method: "misskey:deleteReaction",
       instanceUrl: "https://misskey.example",
@@ -136,7 +137,143 @@ describe("Misskey reaction API targets for Renotes and quotes", () => {
   });
 });
 
+const owner = { userId: "user", instanceUrl: "https://misskey.example" };
+
+/** Simulate the handoff from the picker to the main timeline. */
+function listenForReaction() {
+  type Listener = (event: unknown, data: MisskeyReaction) => void;
+  const handlers = new Map<string, Listener>();
+  vi.stubGlobal("window", {
+    ipc: {
+      on: (channel: string, handler: Listener) => {
+        handlers.set(channel, handler);
+        return () => handlers.delete(channel);
+      },
+    },
+  });
+  streamScope = effectScope();
+  streamScope.run(() => useStream().setupIpcHandlers());
+  return async (data: MisskeyReaction) => {
+    handlers.get("main:reaction")!(undefined, data);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+}
+
+/** Switch accounts without changing the displayed note ID. */
+function switchAccount(root: ReturnType<typeof useStore>) {
+  root.users.push({ ...root.users[0], id: "other", token: "other-token" });
+  root.timelines[0].available = false;
+  root.timelines.push({
+    ...root.timelines[0],
+    id: "other-home",
+    available: true,
+    userId: "other",
+    posts: JSON.parse(JSON.stringify(root.timelines[0].posts)),
+  });
+}
+
+/** Leave the next mutation pending so a different user action can run first. */
+function pauseMutation() {
+  let complete!: () => void;
+  invoke.mockReturnValueOnce(
+    new Promise((resolve) => {
+      complete = () => resolve({ ok: true });
+    }),
+  );
+  return async () => {
+    complete();
+    await new Promise<void>((done) => setImmediate(done));
+  };
+}
+
 describe("Misskey reactions dispatched through the timeline IPC handler", () => {
+  it.each([false, true])("cancels a stale picker without touching B's reaction (reacted %s)", async (reacted) => {
+    const { root, post } = setup({}, reacted);
+    const select = listenForReaction();
+    const choice = { ...owner, postId: post.id, reaction: "👍" };
+    switchAccount(root);
+    await select(choice);
+    expect(invoke).not.toHaveBeenCalled();
+    expect(root.errors).toHaveLength(1);
+    expect((root.timelines[1].posts[0] as MisskeyNote).renote?.myReaction).toBe(reacted ? "👍" : null);
+  });
+
+  it("rejects a server mismatch even when the local user and note IDs match", async () => {
+    const { root, post } = setup({});
+    await listenForReaction()({ ...owner, instanceUrl: "https://other.example", postId: post.id, reaction: "👍" });
+    expect(invoke).not.toHaveBeenCalled();
+    expect(root.errors).toHaveLength(1);
+  });
+
+  it("keeps the original credentials through a replacement and its verification", async () => {
+    const { root, post } = setup({}, true);
+    const select = listenForReaction();
+    const complete = pauseMutation();
+    invoke
+      .mockResolvedValueOnce({ ok: false, error: { message: "ambiguous result" } })
+      .mockResolvedValueOnce({ ok: true, data: { ...post.renote, myReaction: "😎" } });
+    await select({ ...owner, postId: post.id, reaction: "😎" });
+    switchAccount(root);
+    await complete();
+    expect(invoke.mock.calls.map(([, p]) => [p.method, p.token])).toEqual([
+      ["misskey:deleteReaction", "test"],
+      ["misskey:createReaction", "test"],
+      ["misskey:getNote", "test"],
+    ]);
+    // B copied the last confirmed state while A's deletion was still pending.
+    expect((root.timelines[1].posts[0] as MisskeyNote).renote?.myReaction).toBe("👍");
+    expect((root.timelines[0].posts[0] as MisskeyNote).renote?.myReaction).toBe("😎");
+  });
+
+  it.each([true, false])("does not present an unverified change as successful (existing: %s)", async (reacted) => {
+    const { store, post } = setup({}, reacted);
+    const choice = { ...owner, postId: post.id, reaction: "👍" };
+    invoke.mockResolvedValue({ ok: false, error: { message: "offline" } });
+    expect(await store.toggleMyReaction(choice)).toBe(false);
+    expect(post.renote?.myReaction).toBe(reacted ? "👍" : null);
+    expect(post.renote?.reactions).toEqual(reacted ? { "👍": 1 } : {});
+    expect(store.isReactionUnconfirmed("user", "original")).toBe(true);
+    expect(store.isReactionUnconfirmed("other", "original")).toBe(false);
+    await store.toggleMyReaction(choice);
+    expect(invoke.mock.calls.map(([, payload]) => payload.method)).toEqual([
+      reacted ? "misskey:deleteReaction" : "misskey:createReaction",
+      "misskey:getNote",
+      "misskey:getNote",
+    ]);
+    invoke.mockResolvedValueOnce({ ok: true, data: { ...post.renote, myReaction: reacted ? null : "👍" } });
+    await store.refreshUnconfirmedReactions();
+    expect(store.isReactionUnconfirmed("user", "original")).toBe(false);
+    expect(post.renote?.myReaction).toBe(reacted ? null : "👍");
+  });
+
+  it("keeps consecutive clicks in order without blocking another account's copy of the same note", async () => {
+    const { root, post } = setup({});
+    const select = listenForReaction();
+    const complete = pauseMutation();
+    const choice = { ...owner, postId: post.id, reaction: "👍" };
+    await select(choice);
+    await select(choice);
+    expect(invoke).toHaveBeenCalledOnce();
+    switchAccount(root);
+    await select({ ...choice, userId: "other" });
+    expect(invoke.mock.calls.map(([, payload]) => payload.token)).toEqual(["test", "other-token"]);
+    await complete();
+    // The queued click must be revalidated after the switch, not sent as either user.
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(root.errors).toHaveLength(1);
+  });
+
+  it("stops a replacement if the original credentials are removed before the create step", async () => {
+    const { root, post } = setup({}, true);
+    const complete = pauseMutation();
+    await listenForReaction()({ ...owner, postId: post.id, reaction: "😎" });
+    root.users = [];
+    await complete();
+    expect(invoke).toHaveBeenCalledOnce();
+    expect(invoke.mock.calls[0][1].method).toBe("misskey:deleteReaction");
+    expect(root.errors).toHaveLength(1);
+  });
+
   const clickCases = cases.flatMap(([label, content, targetId]) =>
     (["create", "delete", "replace"] as const).map((operation) => ({ label, content, targetId, operation })),
   );
@@ -152,20 +289,7 @@ describe("Misskey reactions dispatched through the timeline IPC handler", () => 
         reactions: { ...note.reactions },
       });
       const otherBefore = reactionState(other);
-      const handlers = new Map<string, (event: unknown, data: { postId: string; reaction: string }) => void>();
-      vi.stubGlobal("window", {
-        ipc: {
-          on: (channel: string, handler: (event: unknown, data: { postId: string; reaction: string }) => void) => {
-            handlers.set(channel, handler);
-            return () => handlers.delete(channel);
-          },
-        },
-      });
-      streamScope = effectScope();
-      streamScope.run(() => useStream().setupIpcHandlers());
-      handlers.get("main:reaction")!(undefined, { postId: post.id, reaction: operation === "replace" ? "😎" : "👍" });
-      // Drain the handler's promise queue and its mocked API responses.
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await listenForReaction()({ ...owner, postId: post.id, reaction: operation === "replace" ? "😎" : "👍" });
 
       const methods =
         operation === "replace"

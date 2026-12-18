@@ -90,7 +90,7 @@ const onClickReaction = (postId: string, reaction: string) => {
  * Emit reply action for this note.
  */
 const replyToPost = () => {
-  emit("reply", props.post);
+  emit("reply", displayNote.value);
 };
 
 /**
@@ -209,6 +209,10 @@ setupStreamSubscription(props);
         </span>
       </template>
     </div>
+    <span v-if="reactionUnconfirmed" role="status">
+      リアクションの送信結果を確認できません
+      <button type="button" class="nn-button size-xsmall" @click="emit('refreshPost', displayNote.id)">再確認</button>
+    </span>
     <div class="reactions" v-if="props.showReactions && reactions.length">
       <button
         class="reaction"

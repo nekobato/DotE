@@ -1,4 +1,5 @@
-import type { Instance, Timeline, User, Settings } from "@shared/types/store";
+import type { Instance, Timeline, User, UserWrite, Settings } from "@shared/types/store";
+import type { MisskeyRegistration } from "@shared/misskey-account";
 import type { PostDraftCommand, PostDraftCommandResult } from "@shared/types/postDraft";
 import type { ApiInvokeResult, IpcSendEventMaps } from "@shared/types/ipc";
 import type { AutoUpdateState } from "@shared/types/update";
@@ -37,8 +38,12 @@ interface IpcEventMaps {
     args: void;
     result: User[];
   };
+  "db:register-misskey": {
+    args: MisskeyRegistration;
+    result: string;
+  };
   "db:upsert-user": {
-    args: Omit<User, "id"> | Partial<User>;
+    args: UserWrite;
     result: User;
   };
   "db:delete-user": {
@@ -52,6 +57,10 @@ interface IpcEventMaps {
   "db:set-timeline": {
     args: Omit<Timeline, "id"> | (Partial<Timeline> & { id: string });
     result: Timeline;
+  };
+  "db:select-timeline": {
+    args: { id: string };
+    result: void;
   };
   "db:delete-timeline": {
     args: { id: string };

@@ -1,5 +1,6 @@
 import type { AppBskyFeedDefs } from "@atproto/api";
 import type { BlueskyReplyRef } from "./bluesky";
+import type { MastodonVisibility } from "./mastodon";
 import type { MastodonToot } from "../../src/types/mastodon";
 import type { MisskeyPollDraft, MisskeyPollInput } from "../misskey-poll";
 import type { MisskeyEntities, MisskeyNote } from "./misskey";
@@ -45,7 +46,7 @@ export type PostDraftContent = {
     poll: MisskeyPollDraft | null;
   };
   mastodon: {
-    visibility: "public" | "unlisted" | "private" | "direct" | "";
+    visibility: MastodonVisibility | "";
     sensitive: boolean;
     language: string;
   };
@@ -69,6 +70,8 @@ export type PostDraftSummary = {
 export type PostDraft = PostDraftSummary & {
   content: PostDraftContent;
   failure?: PostFailure;
+  /** An earlier request cannot safely be replayed verbatim. */
+  retryBlockedReason?: string;
 };
 
 export type PostRequest =
@@ -77,6 +80,7 @@ export type PostRequest =
       text: string | null;
       cw: string | null;
       visibility?: string;
+      visibleUserIds?: string[];
       localOnly: boolean;
       noExtractMentions: boolean;
       noExtractHashtags: boolean;
@@ -94,7 +98,7 @@ export type PostRequest =
       mediaIds?: string[];
       sensitive: boolean;
       spoilerText: string;
-      visibility?: "public" | "unlisted" | "private" | "direct";
+      visibility?: MastodonVisibility;
       language?: string;
     }
   | {
