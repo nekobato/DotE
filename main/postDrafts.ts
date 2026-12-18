@@ -63,6 +63,35 @@ function rejection(error: unknown): PostFailure | undefined {
   return undefined;
 }
 
+/** A legacy attempt must not be replayed with an unspecified audience for a restricted reply. */
+function replyAudienceError(draft: StoredPostDraft, request: PostRequest) {
+  const parent = draft.source.post;
+  if (
+    request.platform === "misskey" &&
+    request.replyId &&
+    parent &&
+    "visibility" in parent &&
+    parent.visibility === "specified"
+  ) {
+    if (
+      !("userId" in parent) ||
+      parent.id !== request.replyId ||
+      !parent.userId ||
+      parent.user?.id !== parent.userId ||
+      request.visibility !== "specified" ||
+      request.visibleUserIds?.length !== 1 ||
+      request.visibleUserIds[0] !== parent.userId
+    ) {
+      return "宛先指定の返信先を確認できません。元の投稿から返信を作成し直してください。";
+    }
+    return;
+  }
+  if (request.platform !== "mastodon" || !request.inReplyToId || request.visibility) return;
+  if (parent && "visibility" in parent && parent.id === request.inReplyToId && parent.visibility === "public") return;
+  return "返信の公開範囲が未指定です。投稿先を確認し、未投稿の場合は公開範囲を選んで返信を作成し直してください。";
+}
+
+/** Reject a changed destination or an unsafe implicit reply before making a request. */
 function validateRequest(draft: StoredPostDraft, request: PostRequest) {
   if (request.platform !== draft.platform) throw new Error("下書きの投稿先が一致しません");
   const { mode, targetId } = draft.context;
@@ -81,6 +110,8 @@ function validateRequest(draft: StoredPostDraft, request: PostRequest) {
         ? (request.renoteId ?? undefined)
         : undefined;
   if (replyId !== expectedReply || quoteId !== expectedQuote) throw new Error("下書きの返信・引用先が一致しません");
+  const audienceError = replyAudienceError(draft, request);
+  if (audienceError) throw new Error(audienceError);
 }
 
 function matchesDestination(attempt: PostAttempt, { instance, user }: Account) {
@@ -246,10 +277,19 @@ export function createPostDraftService({
     if (command.action === "load") {
       if (!draft) return null;
       const { attempt, ...form } = draft;
+      const status = statusOf(draft);
+      const request = isPostResultUnresolved(status) ? attempt?.request : undefined;
+      const retryBlockedReason = request && replyAudienceError(draft, request);
+      const content = { ...form.content, attachments: await store.loadAttachments(draft) };
+      // A retry replays the original request, even if account preferences have changed since then.
+      if (request?.platform === "mastodon" && request.inReplyToId) {
+        content.mastodon = { ...content.mastodon, visibility: request.visibility ?? "" };
+      }
       return {
         ...form,
-        status: statusOf(draft),
-        content: { ...form.content, attachments: await store.loadAttachments(draft) },
+        ...(retryBlockedReason && { retryBlockedReason }),
+        status,
+        content,
       };
     }
 
@@ -307,6 +347,7 @@ export function createPostDraftService({
         if (!attempt || (status !== "unknown" && status !== "unposted"))
           throw new Error("再送できる投稿が見つかりません");
         if (!matchesDestination(attempt, account)) throw new Error("投稿先の接続先が変更されました");
+        validateRequest(draft, attempt.request);
         if ("record" in attempt && status !== "unposted") throw new Error("先に投稿結果を確認してください");
         return dispatch(draft, attempt, account, key, true);
       }

@@ -1,7 +1,7 @@
 import { computed, ref } from "vue";
 import { useWebSocket } from "@vueuse/core";
 import { ChannelName, MastodonChannelName } from "@shared/types/store";
-import { MastodonToot } from "@/types/mastodon";
+import type { MastodonNotification, MastodonToot } from "@/types/mastodon";
 
 export type MastodonStreamChannel =
   | "public"
@@ -26,7 +26,7 @@ export const channelToMastodonStreaName = (channel: ChannelName): MastodonStream
     case "mastodon:publicTimeline":
       return "public";
     case "mastodon:hashtag":
-      return "hashtag:local";
+      return "hashtag";
     case "mastodon:list":
       return "list";
     case "mastodon:notifications":
@@ -74,10 +74,12 @@ type ConnectOptions = {
 
 export const useMastodonStream = ({
   onUpdate,
+  onNotification,
   onStatusUpdate,
   onDelete,
   onReconnect,
 }: {
+  onNotification: (notification: MastodonNotification) => void;
   onUpdate: (toot: MastodonToot) => void;
   onStatusUpdate: (toot: MastodonToot) => void;
   onDelete: (id: string) => void;
@@ -87,7 +89,7 @@ export const useMastodonStream = ({
   const reconnecting = ref(false);
   const url = ref<string>();
 
-  const { status, open, close } = useWebSocket(url, {
+  const { status, open, close, ws } = useWebSocket(url, {
     immediate: false,
     autoConnect: false,
     autoReconnect: {
@@ -110,12 +112,16 @@ export const useMastodonStream = ({
     onError(_, error) {
       console.error("ws:error", error);
     },
-    onMessage(_, event) {
+    onMessage(socket, event) {
+      if (socket !== ws.value || !shouldReconnect.value) return;
       try {
         const data = JSON.parse(event.data);
         switch (data.event) {
           case "connected":
             console.log("ws:connected");
+            break;
+          case "notification":
+            onNotification(JSON.parse(data.payload));
             break;
           case "update":
             onUpdate(JSON.parse(data.payload));

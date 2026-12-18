@@ -3,7 +3,9 @@ import { useStore } from "@/store";
 import { useBlueskyStore } from "@/store/bluesky";
 import { NewUser, useUsersStore } from "@/store/users";
 import { Icon } from "@iconify/vue";
-import { ref, watch } from "vue";
+import { ref, shallowRef, watch } from "vue";
+import type { MisskeyAccount } from "@shared/misskey-account";
+import { ipcSend } from "@/utils/ipc";
 import { ElAvatar, ElRadioButton, ElRadioGroup } from "element-plus";
 import type { User } from "@shared/types/store";
 import AddAccountMisskey from "./AddAccountMisskey.vue";
@@ -24,6 +26,9 @@ const state = ref({
 });
 
 const newAccountInstanceType = ref<"misskey" | "mastodon" | "bluesky">();
+const pendingMisskey = shallowRef<MisskeyAccount>();
+const saving = ref(false);
+const saveError = ref("");
 
 const startDeleteAccount = (id: string) => {
   resetStatues();
@@ -62,16 +67,33 @@ const startAddAccount = () => {
 };
 
 const exitAddAccount = () => {
+  if (saving.value) return;
+  pendingMisskey.value = undefined;
+  saveError.value = "";
   newAccountInstanceType.value = undefined;
+};
+
+/** MiAuth tokens can only be fetched once. Retry the save using the original approval. */
+const saveMisskeyAccount = async (account: MisskeyAccount) => {
+  if (saving.value) return;
+  pendingMisskey.value = account;
+  saving.value = true;
+  saveError.value = "";
+  try {
+    await usersStore.registerMisskey(account);
+    pendingMisskey.value = undefined;
+    newAccountInstanceType.value = undefined;
+    ipcSend("main:reload");
+  } catch {
+    saveError.value = "登録を完了できませんでした。認証済みの情報で保存を再試行できます。";
+  } finally {
+    saving.value = false;
+  }
 };
 
 const createAccount = async (user: NewUser) => {
   newAccountInstanceType.value = undefined;
   await usersStore.createUser(user);
-};
-
-const closeAddAccount = () => {
-  newAccountInstanceType.value = undefined;
 };
 </script>
 
@@ -134,27 +156,43 @@ const closeAddAccount = () => {
         <button class="nn-button size-small action" v-if="!newAccountInstanceType" @click="startAddAccount">
           <Icon icon="mingcute:add-fill" class="nn-icon" />
         </button>
-        <button class="nn-button size-small action" v-if="newAccountInstanceType" @click="exitAddAccount">
+        <button
+          class="nn-button size-small action"
+          v-if="newAccountInstanceType"
+          :disabled="saving"
+          @click="exitAddAccount"
+        >
           <Icon icon="ion:close" class="nn-icon" />
         </button>
       </div>
     </div>
     <div class="dote-field-row as-thread indent-1 active" v-if="newAccountInstanceType">
       <div class="content">
-        <ElRadioGroup v-model="newAccountInstanceType" size="small">
+        <ElRadioGroup v-model="newAccountInstanceType" :disabled="!!pendingMisskey" size="small">
           <ElRadioButton class="radio-button" key="misskey" value="misskey">Misskey</ElRadioButton>
           <ElRadioButton class="radio-button" key="mastodon" value="mastodon">Mastodon</ElRadioButton>
           <ElRadioButton class="radio-button" key="bluesky" value="bluesky">Bluesky</ElRadioButton>
         </ElRadioGroup>
       </div>
     </div>
-    <AddAccountMisskey v-if="newAccountInstanceType === 'misskey'" @complete="createAccount" @close="closeAddAccount" />
+    <div v-if="pendingMisskey" class="dote-field-row as-thread indent-1 active">
+      <span v-if="saving" role="status">アカウントを登録しています…</span>
+      <template v-else>
+        <span role="alert">{{ saveError }}</span>
+        <button class="nn-button size-small action" @click="saveMisskeyAccount(pendingMisskey)">保存を再試行</button>
+      </template>
+    </div>
+    <AddAccountMisskey
+      v-else-if="newAccountInstanceType === 'misskey'"
+      @complete="saveMisskeyAccount"
+      @close="exitAddAccount"
+    />
     <AddAccountMastodon
       v-if="newAccountInstanceType === 'mastodon'"
       @complete="createAccount"
-      @close="closeAddAccount"
+      @close="exitAddAccount"
     />
-    <AddAccountBluesky v-if="newAccountInstanceType === 'bluesky'" @complete="createAccount" @close="closeAddAccount" />
+    <AddAccountBluesky v-if="newAccountInstanceType === 'bluesky'" @complete="createAccount" @close="exitAddAccount" />
   </div>
 </template>
 

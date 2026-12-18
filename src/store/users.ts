@@ -1,11 +1,10 @@
 import { ipcInvoke } from "@/utils/ipc";
-import { MisskeyEntities } from "@shared/types/misskey";
+import type { MisskeyAccount } from "@shared/misskey-account";
 import type { Instance, User, InstanceType } from "@shared/types/store";
 import { defineStore } from "pinia";
 import { useStore } from ".";
 import { useInstanceStore } from "./instance";
 import { useTimelineStore } from "./timeline";
-import { defaultChannelNameFromType } from "@/utils/dote";
 import type { ApiInvokeResult } from "@shared/types/ipc";
 
 export type NewUser = Omit<User, "id" | "instanceId"> & {
@@ -58,6 +57,21 @@ export const useUsersStore = defineStore("users", () => {
     await timelineStore.deleteTimelineByUserId(id);
   };
 
+  /** Resolve the server before committing all records, including the first timeline, in a single write. */
+  const registerMisskey = async (account: MisskeyAccount) => {
+    const instance = store.instances.find((item) => item.type === "misskey" && item.url === account.instanceUrl);
+    let details: Pick<Instance, "name" | "iconUrl">;
+    if (instance) {
+      details = { name: instance.name, iconUrl: instance.iconUrl };
+    } else {
+      const result = await getInstanceStore().getMisskeyInstanceMeta(account.instanceUrl);
+      if (!result.ok || !result.data?.uri) throw new Error("Misskeyのサーバー情報を取得できませんでした");
+      details = { name: result.data.name ?? "", iconUrl: result.data.iconUrl ?? "" };
+    }
+    const id = await ipcInvoke("db:register-misskey", { ...account, instance: details });
+    if (!id) throw new Error("Misskeyのアカウントを保存できませんでした");
+  };
+
   const createUser = async (newUser: NewUser) => {
     const instanceStore = getInstanceStore();
     const timelineStore = getTimelineStore();
@@ -76,7 +90,7 @@ export const useUsersStore = defineStore("users", () => {
     }
 
     // User作成
-    await ipcInvoke("db:upsert-user", {
+    const created = await ipcInvoke("db:upsert-user", {
       name: newUser.name,
       avatarUrl: newUser.avatarUrl || "",
       token: newUser.token,
@@ -87,24 +101,18 @@ export const useUsersStore = defineStore("users", () => {
     await store.initUsers();
     await store.initInstances();
 
-    // Timelineの長さが0ならば作成
+    // Other accounts may already exist without a timeline.
     if (store.timelines.length === 0) {
-      await timelineStore.createTimeline({
-        userId: store.users[0].id,
-        channel: defaultChannelNameFromType(instance?.type),
-        options: {},
-        updateInterval: 60 * 1000, // 60 sec
-        available: true,
-      });
+      await timelineStore.createHomeTimeline(created.id);
     }
 
-    store.initTimelines();
+    await store.initTimelines();
   };
 
   const checkAndUpdateUser = async (user: User) => {
     const instanceStore = getInstanceStore();
 
-    const instance = instanceStore.findInstance(user.instanceId);
+    const instance = instanceStore.findInstanceByUserId(user.id);
     if (!instance) {
       store.$state.errors.push({
         message: `${user.name}のインスタンスが見つかりませんでした`,
@@ -113,20 +121,7 @@ export const useUsersStore = defineStore("users", () => {
     }
 
     if (instance.type === "misskey") {
-      const result = await ipcInvoke("api", {
-        method: "misskey:getI",
-        instanceUrl: instance.url,
-        token: user.token,
-      });
-      const data = unwrapApiResult(result, `${user.name}の認証失敗`);
-
-      if (data) {
-        await ipcInvoke("db:upsert-user", {
-          id: user.id,
-          name: (data as MisskeyEntities.User).username,
-          avatarUrl: (data as MisskeyEntities.User).avatarUrl ?? undefined,
-        });
-      }
+      return store.refreshMisskeyProfile(user);
     } else if (instance.type === "mastodon") {
       const result = await ipcInvoke("api", {
         method: "mastodon:getAccount",
@@ -153,15 +148,6 @@ export const useUsersStore = defineStore("users", () => {
     }
   };
 
-  const postMisskeyAuth = async ({ instanceUrl, sessionId }: { instanceUrl: string; sessionId: string }) => {
-    const result = await ipcInvoke("api", {
-      method: "misskey:checkMiAuth",
-      instanceUrl: instanceUrl,
-      sessionId: sessionId,
-    });
-    return unwrapApiResult(result, `${instanceUrl}の認証失敗`) as MisskeyEntities.User | undefined;
-  };
-
   const findUser = (userId: string) => {
     const user = store.$state.users.find((user) => user.id === userId);
     return user;
@@ -174,5 +160,5 @@ export const useUsersStore = defineStore("users", () => {
     return instance;
   };
 
-  return { users, isEmpty, deleteUser, createUser, checkAndUpdateUsers, postMisskeyAuth, findUser, findInstance };
+  return { users, isEmpty, deleteUser, createUser, registerMisskey, checkAndUpdateUsers, findUser, findInstance };
 });

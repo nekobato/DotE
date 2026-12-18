@@ -185,16 +185,12 @@ export const useMastodonStore = defineStore("mastodon", () => {
     return result.data;
   };
 
-  const getList = async () => {
-    const timeline = getTimelineStore();
-    if (!timeline.currentUser) return [];
-    const result = await ipcInvoke("api", {
-      method: "mastodon:getList",
-      instanceUrl: timeline.currentInstance?.url,
-      token: timeline.currentUser.token,
-    });
-    const lists = unwrapApiResult(result, "リストの取得失敗");
-    return lists ?? [];
+  /** Load lists for the account being edited in settings. */
+  const getList = async (userId: string) => {
+    const access = accessForAccount(userId);
+    if (!access) return [];
+    const result = await ipcInvoke("api", { method: "mastodon:getList", ...access });
+    return unwrapApiResult(result, "リストの取得失敗") ?? [];
   };
 
   const toggleFavourite = async ({ id, favourited }: { id: string; favourited: boolean }) => {
@@ -313,7 +309,7 @@ export const useMastodonStore = defineStore("mastodon", () => {
     return true;
   };
 
-  const fetchPosts = async () => {
+  const fetchPosts = async (isLatest = () => true) => {
     const timeline = getTimelineStore();
     const request = captureTimelineRequest(store, timeline);
     if (!timeline.current || !timeline.currentUser || !timeline.currentInstance) {
@@ -321,6 +317,8 @@ export const useMastodonStore = defineStore("mastodon", () => {
     }
     const target = timeline.current;
     if (target.channel === "mastodon:bookmarks") return fetchBookmarks();
+    const previousIds = new Set(target.posts.map(({ id }) => id));
+
     const version = ++bookmarkVersion;
     const instance = timeline.currentInstance;
     const user = timeline.currentUser;
@@ -343,7 +341,7 @@ export const useMastodonStore = defineStore("mastodon", () => {
         : undefined,
     ]);
 
-    if (!request.isValid()) return;
+    if (!isLatest() || !request.isValid()) return;
     const data = unwrapApiResult(result, `${instance.name}のタイムラインを取得できませんでした`);
     if (!Array.isArray(data)) return false;
 
@@ -352,10 +350,10 @@ export const useMastodonStore = defineStore("mastodon", () => {
         const marker = unwrapApiResult(markerResult, "通知の既読位置を取得できませんでした");
         timeline.setMastodonNotificationReadMarker(target.id, marker?.notifications?.last_read_id);
       }
-      timeline.setNotifications(data, target.id);
+      timeline.mergeNotificationPage(target, data);
     } else if (timeline.current?.id === target.id) {
       observeBookmarks(user.id, data, version);
-      timeline.setPosts(data);
+      timeline.setPosts(data, previousIds);
     }
     return true;
   };
@@ -365,7 +363,8 @@ export const useMastodonStore = defineStore("mastodon", () => {
     if (timeline.current?.channel === "mastodon:bookmarks") return;
     const request = captureTimelineRequest(store, timeline);
     const version = ++bookmarkVersion;
-    if (store.timelines[timeline.currentIndex]?.posts?.length === 0) return;
+    const sinceId = timeline.newestServerPostId();
+    if (!sinceId) return timeline.fetchInitialPosts();
     if (timeline.current && timeline.currentUser && timeline.currentInstance) {
       try {
         const result = await ipcInvoke("api", {
@@ -375,7 +374,7 @@ export const useMastodonStore = defineStore("mastodon", () => {
           channelId: timeline.current.options?.channelId, // option
           listId: timeline.current.options?.listId, // option
           tag: timeline.current.options?.tag, // option
-          sinceId: timeline.newestServerPostId(),
+          sinceId,
           limit: 40,
         });
         if (!request.isCurrent()) return;
@@ -385,7 +384,7 @@ export const useMastodonStore = defineStore("mastodon", () => {
         );
         if (!Array.isArray(data) || data.length === 0) return;
         observeBookmarks(timeline.currentUser.id, data, version);
-        timeline.mergeFetchedPosts(data);
+        timeline.mergeFetchedPosts(data, sinceId);
       } catch (e) {
         if (!request.isCurrent()) return;
         store.$state.errors.push({

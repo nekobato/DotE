@@ -1,5 +1,6 @@
 import type { useStore } from ".";
 import type { useTimelineStore } from "./timeline";
+import { timelineSourceKey } from "@/utils/timelineSettings";
 
 /** Bind every response to the original timeline object, account, provider and query. */
 export const captureTimelineRequest = (
@@ -13,9 +14,7 @@ export const captureTimelineRequest = (
     const instance = store.instances.find((candidate) => candidate.id === user?.instanceId);
     if (!user || !instance) return undefined;
     return JSON.stringify({
-      timelineId: target.id,
-      channel: target.channel,
-      options: target.options,
+      source: timelineSourceKey(target),
       userId: user.id,
       instanceId: user.instanceId,
       token: user.token,

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { NodeSavedSession } from "@atproto/oauth-client-node";
 import type { User } from "../shared/types/store";
 import type { StoreSchema } from "./db";
+import { misskeyProfile, type MisskeyRegistration } from "../shared/misskey-account";
 
 const { context } = vi.hoisted(() => ({ context: { directory: "" } }));
 
@@ -69,6 +70,120 @@ describe("instance persistence with the installed electron-store", () => {
     const before = readFileSync(db.store.path, "utf8");
     expect(() => Reflect.apply(db.upsertInstance, undefined, [{ ...instance, iconUrl: null }])).toThrow();
     expect(readFileSync(db.store.path, "utf8")).toBe(before);
+  });
+});
+
+describe("timeline selection persistence", () => {
+  const home = { userId: "owner", channel: "misskey:homeTimeline", options: {}, updateInterval: 60000 } as const;
+
+  it.each([false, true])(
+    "repairs ambiguous rows with available=%s in one write and preserves markers",
+    async (available) => {
+      const db = await import("./db");
+      const first = { ...home, id: "a", available, lastReadNotificationId: "123" };
+      const second = { ...home, id: "b", available, lastReadId: "456" };
+      db.store.set("timelines", [first, second]);
+      const write = vi.spyOn(db.store, "set");
+      try {
+        db.selectTimeline("b");
+        expect(write).toHaveBeenCalledExactlyOnceWith("timelines", [
+          { ...first, available: false },
+          { ...second, available: true },
+        ]);
+        db.setTimeline({ ...first, available: true, lastReadNotificationId: "124" });
+        expect(db.getTimelineAll()).toMatchObject([
+          { available: false, lastReadNotificationId: "124" },
+          { available: true, lastReadId: "456" },
+        ]);
+      } finally {
+        write.mockRestore();
+      }
+    },
+  );
+
+  it("leaves the saved selection intact on a missing target or a failed disk write", async () => {
+    const db = await import("./db");
+    db.store.set("timelines", [
+      { ...home, id: "a", available: true },
+      { ...home, id: "b", available: false },
+    ]);
+    const before = readFileSync(db.store.path, "utf8");
+    expect(() => db.selectTimeline("missing")).toThrow();
+    const write = vi.spyOn(db.store, "set").mockImplementationOnce(() => {
+      throw new Error("disk full");
+    });
+    try {
+      expect(() => db.selectTimeline("b")).toThrow("disk full");
+      expect(readFileSync(db.store.path, "utf8")).toBe(before);
+    } finally {
+      write.mockRestore();
+    }
+    db.selectTimeline("b");
+    vi.resetModules();
+    const reopened = await import("./db");
+    expect(reopened.getTimelineAll().map((row) => row.available)).toEqual([false, true]);
+  });
+});
+
+describe("Misskey account persistence", () => {
+  const registration: MisskeyRegistration = {
+    ...misskeyProfile({ id: "remote", username: "alice", name: null, avatarUrl: "" })!,
+    token: "test-credential",
+    instanceUrl: "https://misskey.example",
+    instance: { name: "Misskey", iconUrl: "" },
+  };
+
+  it("reopens a nameless account and its first timeline, even if other users had no timelines", async () => {
+    const db = await import("./db");
+    db.store.set({
+      users: [{ id: "other", instanceId: "another", name: "Other", avatarUrl: "", token: "" }],
+      timelines: [],
+    });
+    const id = db.registerMisskey(registration);
+    expect(db.registerMisskey(registration)).toBe(id);
+    const timelines = db.getTimelineAll();
+    expect(timelines).toMatchObject([{ userId: id, channel: "misskey:homeTimeline", available: true }]);
+    expect(readFileSync(db.store.path, "utf8")).not.toContain(registration.token);
+    vi.resetModules();
+    const reopened = await import("./db");
+    expect(await reopened.getUserAll()).toMatchObject([
+      { id: "other" },
+      { id, name: "alice", misskey: { id: "remote", username: "alice", name: null }, token: registration.token },
+    ]);
+    expect(reopened.getTimelineAll()).toEqual(timelines);
+    const second = reopened.registerMisskey({ ...registration, instanceUrl: "https://other.example" });
+    expect(second).not.toBe(id);
+    expect(reopened.getTimelineAll()).toEqual(timelines);
+  });
+
+  it("does not commit a partial server or account on failure", async () => {
+    const db = await import("./db");
+    db.store.set({ timelines: [], users: [], instances: [] });
+    const before = readFileSync(db.store.path, "utf8");
+    const invalid = { ...registration, instance: { ...registration.instance, iconUrl: 3 } };
+    expect(() => Reflect.apply(db.registerMisskey, undefined, [invalid])).toThrow();
+    expect(readFileSync(db.store.path, "utf8")).toEqual(before);
+  });
+
+  it("patches the second of two legacy accounts on one server without replacing either token", async () => {
+    const db = await import("./db");
+    const users = ["first", "second"].map((id) => ({
+      id,
+      name: id,
+      instanceId: "same",
+      avatarUrl: "",
+      token: Buffer.from(id + "-token").toString("base64"),
+    }));
+    db.store.set("users", users);
+    const profile = misskeyProfile({ id: "alice-id", username: "alice", name: "Alice A" })!;
+    db.upsertUser({ id: "second", instanceId: "same", ...profile });
+    expect(() => db.upsertUser({ id: "second", instanceId: "another", ...profile })).toThrow();
+    expect(() => db.upsertUser({ id: "gone", ...profile })).toThrow();
+    expect(db.store.get("users")).toEqual([users[0], { ...users[1], ...profile }]);
+    expect(await db.getUser("second", "same")).toMatchObject({ token: "second-token", ...profile });
+    db.upsertUser({ id: "second", instanceId: "same", token: "renewed-token" });
+    expect(await db.getUser("second", "same")).toMatchObject({ token: "renewed-token", ...profile });
+    expect(db.store.get("users")[0]).toEqual(users[0]);
   });
 });
 

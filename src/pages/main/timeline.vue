@@ -1,6 +1,8 @@
 <script setup lang="ts">
 // Vue関連
 import { computed, nextTick, provide, reactive, ref, onBeforeUnmount, onMounted, watch } from "vue";
+import { resolveMisskeyNote } from "@/utils/misskey";
+import { timelineSettingError } from "@/utils/timelineSettings";
 import { useRouter } from "vue-router";
 
 // 外部ライブラリ
@@ -51,6 +53,8 @@ import type {
 import { mastodonViewActionsKey } from "@/types/mastodon-discovery";
 import type { BlueskyNotification as BlueskyNotificationType } from "@/types/bluesky";
 import type { BlueskyFeedEntry } from "@shared/types/bluesky";
+import type { MisskeyStreamAccount } from "@shared/types/ipc";
+import { ownsMisskeyNote } from "@shared/misskey-account";
 import { MisskeyEntities, type MisskeyNote as MisskeyNoteType } from "@shared/types/misskey";
 
 // ユーティリティ
@@ -105,22 +109,20 @@ const onMisskeyRefreshPost = (postId: string) => {
   void misskeyStore.updatePost({ postId });
 };
 
-/**
- * Misskeyのリアクション追加ウィンドウを開きます。
- */
+/** Bind both reaction shortcuts to their originating account without forwarding credentials. */
+const reactionAccount = (): MisskeyStreamAccount | undefined => {
+  const instance = timelineStore.currentInstance;
+  const user = timelineStore.currentUser;
+  if (instance?.type !== "misskey" || !instance.url || !user?.token) return;
+  return { userId: user.id, instanceUrl: instance.url };
+};
+
+/** Open the emoji picker for the account that initiated the action. */
 const onMisskeyNewReaction = (postId: string) => {
-  const instanceUrl = timelineStore.currentInstance?.url;
-  const token = timelineStore.currentUser?.token;
-  if (!instanceUrl || !token) {
-    console.warn("Misskeyのリアクションウィンドウに必要な情報が不足しています", {
-      instanceUrl,
-      hasToken: Boolean(token),
-    });
-    return;
-  }
+  const account = reactionAccount();
+  if (!account) return;
   ipcSend("post:reaction", {
-    instanceUrl,
-    token,
+    ...account,
     noteId: postId,
     emojis: emojis.value || [],
   });
@@ -130,7 +132,8 @@ const onMisskeyNewReaction = (postId: string) => {
  * Misskeyのリアクション操作を行います。
  */
 const onMisskeyReaction = (payload: { postId: string; reaction: string }) => {
-  ipcSend("main:reaction", payload);
+  const account = reactionAccount();
+  if (account) ipcSend("main:reaction", { ...payload, ...account });
 };
 
 /**
@@ -268,8 +271,16 @@ const discoveryTimeline = computed(() =>
 const hasTimelineItems = computed(
   () => !!(timelineStore.current?.posts.length || timelineStore.current?.notifications.length),
 );
+const missingSetting = computed(() => {
+  if (!store.users.length) return "設定でアカウントを追加してください";
+  if (!timelineStore.current?.channel) return "設定で表示するタイムラインを選択してください";
+  if (!timelineStore.currentUser || !timelineStore.currentInstance)
+    return "設定でタイムラインのアカウントを確認してください";
+  return timelineSettingError(timelineStore.current);
+});
 const timelineLoading = computed(
   () =>
+    !missingSetting.value &&
     !hasTimelineItems.value &&
     !blueskyReconnectUser.value &&
     !bookmarkTimeline.value?.loaded &&
@@ -303,7 +314,11 @@ const addBlueskyFeed = async (feed: BlueskyFeedEntry) => {
   if (!userId) return;
   const id = await blueskyStore.saveDiscoveryTimeline(userId, { feed });
   if (origin !== currentView.value) return;
-  await timelineStore.changeActiveTimeline(store.timelines.findIndex((timeline) => timeline.id === id));
+  try {
+    await timelineStore.changeActiveTimeline(store.timelines.findIndex((timeline) => timeline.id === id));
+  } catch {
+    store.errors.push({ message: "フィードは追加されました。切り替えに失敗したため、一覧から選択してください" });
+  }
   await closeViews();
 };
 const canScrollToTop = computed(() => scrollState.value.canScrollToTop);
@@ -426,16 +441,8 @@ const isDeletingPost = ref(false);
 /**
  * Check if this Misskey note belongs to the active account.
  */
-const canDeleteMisskeyPost = (post: MisskeyNoteType) => {
-  const currentUser = timelineStore.currentUser;
-  const authorHost = (post.user as { host?: string | null }).host;
-  return (
-    timelineStore.currentInstance?.type === "misskey" &&
-    Boolean(currentUser?.name) &&
-    post.user.username === currentUser?.name &&
-    !authorHost
-  );
-};
+const canDeleteMisskeyPost = (post: MisskeyNoteType) =>
+  ownsMisskeyNote(timelineStore.currentUser, timelineStore.currentInstance, post);
 
 /**
  * Check if this Mastodon timeline item belongs to the active account.
@@ -487,7 +494,7 @@ const cancelPostDelete = () => {
  */
 const onMisskeyDeleteRequest = (post: MisskeyNoteType) => {
   const userId = timelineStore.currentUser?.id;
-  if (!userId) return;
+  if (!userId || !canDeleteMisskeyPost(post)) return;
   openPostDeleteDialog({
     platform: "misskey",
     userId,
@@ -620,7 +627,17 @@ const state = reactive({
 
 const onScroll = () => {
   if (currentView.value) return;
+  const previous = scrollPosition.value;
   scrollPosition.value = timelineContainer.value?.scrollTop || 0;
+  if (
+    previous > 0 &&
+    scrollPosition.value <= 0 &&
+    timelineStore.isReadmoreLocked &&
+    timelineStore.currentInstance?.type === "bluesky"
+  ) {
+    timelineStore.applyPendingNewPosts();
+    void timelineStore.fetchInitialPosts();
+  }
 };
 
 const scrollToTop = () => {
@@ -793,6 +810,13 @@ onBeforeUnmount(() => {
           :hideCw="store.settings.misskey.hideCw"
           :showReactions="store.settings.misskey.showReactions"
           :lineStyle="store.settings.postStyle"
+          :reactionUnconfirmed="
+            timelineStore.currentUser &&
+            misskeyStore.isReactionUnconfirmed(
+              timelineStore.currentUser.id,
+              resolveMisskeyNote(post as MisskeyNoteType).id,
+            )
+          "
           :canDelete="canDeleteMisskeyPost(post as MisskeyNoteType)"
           theme="default"
           :key="post.id"
@@ -889,7 +913,13 @@ onBeforeUnmount(() => {
         />
       </PostList>
       <MisskeyAdCarousel v-if="ads.length" :items="ads" />
-      <DoteKiraKiraLoading v-if="timelineLoading" class="timeline-loading" />
+      <div v-if="missingSetting" role="status">
+        <p>{{ missingSetting }}</p>
+        <button class="nn-button size-small" type="button" @click="router.push({ name: 'MainSettings' })">
+          設定を開く
+        </button>
+      </div>
+      <DoteKiraKiraLoading v-else-if="timelineLoading" class="timeline-loading" />
       <MastodonFeedback v-if="bookmarkTimeline?.error" :error="bookmarkTimeline.error" action="ブックマークを取得">
         <button
           v-if="!bookmarkTimeline.nextCursor"

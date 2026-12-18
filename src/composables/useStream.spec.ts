@@ -24,9 +24,10 @@ afterEach(() => {
 });
 
 /** Collect frames without opening a network connection. */
-function memorySocket() {
+function memorySocket(url: string) {
   const frames: { type: string; body: { id: string } }[] = [];
   return {
+    url,
     frames,
     send: (message: string) => frames.push(JSON.parse(message)),
     close: vi.fn(),
@@ -41,8 +42,8 @@ function setup() {
   vi.useFakeTimers();
   scope = effectScope();
   const sockets: ReturnType<typeof memorySocket>[] = [];
-  vi.stubGlobal("WebSocket", function WebSocket() {
-    const socket = memorySocket();
+  vi.stubGlobal("WebSocket", function WebSocket(url: string) {
+    const socket = memorySocket(url);
     sockets.push(socket);
     return socket;
   });
@@ -100,6 +101,63 @@ function setup() {
   };
   return { sockets, events, send, mount, stream, root, diff };
 }
+
+describe("timeline subscriptions", () => {
+  it("maps Misskey social and notification channels and deduplicates incoming notifications", async () => {
+    const { sockets, stream, root } = setup();
+    const active = root.timelines[0];
+    active.channel = "misskey:socialTimeline";
+    stream.initStream();
+    sockets[1].onopen();
+    expect(sockets[1].frames[0].body).toMatchObject({ channel: "hybridTimeline" });
+    active.channel = "misskey:notifications";
+    stream.initStream();
+    await nextTick();
+    const socket = sockets[2];
+    socket.onopen();
+    expect(socket.frames[0].body).toMatchObject({ channel: "main" });
+    const message = {
+      data: JSON.stringify({
+        type: "channel",
+        body: { id: socket.frames[0].body.id, type: "notification", body: { type: "follow", id: "101" } },
+      }),
+    };
+    sockets[1].onmessage(message);
+    expect(active.notifications).toHaveLength(0);
+    socket.onmessage(message);
+    socket.onmessage(message);
+    expect(active.notifications).toHaveLength(1);
+    expect(active.posts).toHaveLength(0);
+    stream.disconnectAllStreams();
+  });
+
+  it("connects Mastodon with list and hashtag filters and displays notification events", async () => {
+    const { sockets, stream, root } = setup();
+    root.instances = [{ id: "server", type: "mastodon", url: "https://mastodon.example" }] as InstanceStore[];
+    const active = root.timelines[0];
+    active.channel = "mastodon:list";
+    active.options = { listId: "42" };
+    stream.initStream();
+    expect(new URL(sockets[1].url).searchParams.get("list")).toBe("42");
+    active.channel = "mastodon:hashtag";
+    active.options = { tag: "猫" };
+    stream.initStream();
+    const params = new URL(sockets[2].url).searchParams;
+    expect(params.get("stream")).toBe("hashtag");
+    expect(params.get("tag")).toBe("猫");
+    active.channel = "mastodon:notifications";
+    active.options = {};
+    stream.initStream();
+    await nextTick();
+    sockets[3].onopen();
+    sockets[3].onmessage({
+      data: JSON.stringify({ event: "notification", payload: JSON.stringify({ id: "101", type: "follow" }) }),
+    });
+    expect(active.notifications).toHaveLength(1);
+    expect(active.posts).toHaveLength(0);
+    stream.disconnectAllStreams();
+  });
+});
 
 describe("Misskey socket lifecycle", () => {
   it("restores only live views on automatic retry without requiring a channel acknowledgement", async () => {

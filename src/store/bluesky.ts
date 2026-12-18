@@ -535,7 +535,7 @@ export const useBlueskyStore = defineStore("bluesky", () => {
     }
   };
 
-  const fetchPosts = async () => {
+  const fetchPosts = async (isLatest = () => true) => {
     const timeline = getTimelineStore();
     const user = timeline.currentUser;
     const request = captureTimelineRequest(store, timeline);
@@ -549,15 +549,24 @@ export const useBlueskyStore = defineStore("bluesky", () => {
       await fetchDiscoveryTimeline(timeline.current);
       return;
     }
-    const targetId = timeline.current.id;
-    const targetChannel = timeline.current.channel;
+    const target = timeline.current;
+    if (target.readmoreLocked) return;
+    const targetId = target.id;
+    const targetChannel = target.channel;
 
     const result = await ipcInvoke("api", {
       method: methodOfChannel[timeline.current.channel],
       did: session.did,
-      limit: 40,
+      limit: targetChannel === "bluesky:homeTimeline" ? Math.max(1, Math.min(40, store.settings.maxPostCount)) : 40,
     });
-    if (!request.isValid() || !isCurrentSession(user.id, session) || markReconnectRequired(user.id, result)) return;
+    if (
+      !isLatest() ||
+      target.readmoreLocked ||
+      !request.isValid() ||
+      !isCurrentSession(user.id, session) ||
+      markReconnectRequired(user.id, result)
+    )
+      return;
     const data = unwrapApiResult(result, `${timeline.currentInstance?.name}のタイムラインを取得できませんでした`);
     if (!data) return false;
     if (timeline.current?.id !== targetId || timeline.current.channel !== targetChannel) return;
@@ -595,7 +604,13 @@ export const useBlueskyStore = defineStore("bluesky", () => {
       limit: 20,
       cursor,
     });
-    if (!request.isCurrent() || !isCurrentSession(user.id, session) || markReconnectRequired(user.id, result)) return;
+    if (
+      !request.isCurrent() ||
+      timeline.current.bluesky?.cursor !== cursor ||
+      !isCurrentSession(user.id, session) ||
+      markReconnectRequired(user.id, result)
+    )
+      return;
     const data = unwrapApiResult(result, `${timeline.currentInstance?.name}の古いタイムラインを取得できませんでした`);
     if (!data) return;
 

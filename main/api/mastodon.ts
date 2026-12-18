@@ -295,6 +295,7 @@ export const mastodonGetTimelineLocal = async ({
 }) => {
   const url = new URL(`/api/v1/timelines/public`, instanceUrl);
   url.searchParams.append("limit", limit.toString());
+  url.searchParams.set("local", "true");
   if (sinceId) {
     url.searchParams.append("since_id", sinceId);
   }
@@ -324,7 +325,7 @@ export const mastodonGetTimelineHashtag = async ({
   sinceId?: string;
   untilId?: string;
 }) => {
-  const url = new URL(`/api/v1/timelines/tag/${tag}`, instanceUrl);
+  const url = new URL(`/api/v1/timelines/tag/${encodeURIComponent(tag)}`, instanceUrl);
   url.searchParams.append("limit", limit.toString());
   if (sinceId) {
     url.searchParams.append("since_id", sinceId);

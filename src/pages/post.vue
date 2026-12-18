@@ -2,6 +2,7 @@
 import Header from "@/components/Header.vue";
 import Layout from "@/components/layouts/WithHeader.vue";
 import { ipcSend } from "@/utils/ipc";
+import type { PostQuitResult } from "@shared/types/ipc";
 import type { PostComposerPayload } from "@shared/types/postDraft";
 import { onBeforeUnmount, ref } from "vue";
 import { useRouter, RouterView } from "vue-router";
@@ -33,6 +34,20 @@ async function requestClose() {
   ipcSend("post:close");
 }
 
+/** Only acknowledge the composer and the quit attempt that started this save. */
+async function prepareQuit(_event: unknown, { requestId }: Pick<PostQuitResult, "requestId">) {
+  const request = ++changeRequest;
+  const page = activePage.value;
+  let status: PostQuitResult["status"];
+  try {
+    status = page?.flushDraft && !(await page.flushDraft()) ? "failed" : "saved";
+  } catch {
+    status = "failed";
+  }
+  if (request !== changeRequest || page !== activePage.value) status = "cancelled";
+  ipcSend("post:quit-result", { requestId, status });
+}
+
 function onEscape(event: KeyboardEvent) {
   if (event.key === "Escape" && !event.isComposing && !event.defaultPrevented) {
     event.preventDefault();
@@ -46,10 +61,7 @@ const listeners = [
   window.ipc?.on("post:reaction", (_, payload) => openPostPage("/post/reaction", payload)),
   window.ipc?.on("post:repost", (_, payload) => openPostPage("/post/create", payload)),
   window.ipc?.on("post:request-close", requestClose),
-  window.ipc?.on("post:prepare-quit", async () => {
-    await activePage.value?.flushDraft?.();
-    ipcSend("post:quit-ready");
-  }),
+  window.ipc?.on("post:prepare-quit", prepareQuit),
   window.ipc?.on("post:close", () => {
     changeRequest += 1;
     void router.replace("/post");

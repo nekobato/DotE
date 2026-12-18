@@ -2,11 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { effectScope, type EffectScope } from "vue";
 import type { InstanceStore, InstanceType } from "@shared/types/store";
-import { useStore, type TimelineStore } from ".";
+import { useStore, type DotEPost, type TimelineStore } from ".";
 import { useTimelineStore } from "./timeline";
 import { useMastodonStore } from "./mastodon";
 import { useMisskeyStore } from "./misskey";
 import { useTimelineReadmore } from "@/composables/useTimelineReadmore";
+import { resolveNotificationId } from "@/utils/notifications";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@/utils/ipc", () => ({ ipcInvoke: invoke }));
@@ -258,5 +259,131 @@ describe("timeline response provenance", () => {
     await pending;
     expect(JSON.stringify(root.timelines[1])).toBe(destination);
     expect(root.errors).toEqual([]);
+  });
+});
+
+describe("live updates and pagination", () => {
+  for (const type of ["misskey", "mastodon"] as const) {
+    it.each(["older-first", "refresh-first"] as const)(
+      "keeps " + type + " notifications, read marker and older cursor in order (%s)",
+      async (order) => {
+        const { timeline, pagination } = setup(type, true);
+        /** Build descending server pages with dates matching their IDs. */
+        const page = (...ids: number[]) =>
+          ids.map((n) => {
+            const at = new Date(Date.UTC(2025, 1, 1) + n * 1000).toISOString();
+            return type === "mastodon"
+              ? { id: String(n), created_at: at, type: "follow", account: {} }
+              : { id: String(n), createdAt: at, type: "follow", user: {} };
+          }) as TimelineStore["notifications"];
+        timeline.setNotifications(page(103, 102));
+        let finish!: (response: unknown) => void;
+        const response = new Promise((resolve) => {
+          finish = resolve;
+        });
+        let releaseOlder!: () => void;
+        const olderGate = new Promise<void>((resolve) => {
+          releaseOlder = resolve;
+        });
+        invoke.mockImplementation(async (event, p) => {
+          if (event === "db:set-timeline") return p;
+          if (p.method.endsWith("getNotificationMarker"))
+            return { ok: true, data: { notifications: { last_read_id: "100" } } };
+          if (!p.method.endsWith("getNotifications")) return { ok: true, data: {} };
+          if (!p.untilId) return response;
+          await olderGate;
+          return { ok: true, data: p.untilId === "102" ? page(101, 100) : page(99, 98) };
+        });
+        const refresh = timeline.fetchDiffPosts();
+        const older = pagination.readmore();
+        if (order === "older-first") {
+          releaseOlder();
+          await older;
+        }
+        finish({ ok: true, data: page(104, 103) });
+        await refresh;
+        releaseOlder();
+        await older;
+        expect(timeline.current?.notifications.map(resolveNotificationId)).toEqual(["104", "103", "102", "101", "100"]);
+        await timeline.markCurrentNotificationsAsRead();
+        expect(timeline.current?.lastReadNotificationId).toBe("104");
+        expect(timeline.currentNotificationUnreadCount).toBe(0);
+        await pagination.readmore();
+        expect(invoke).toHaveBeenLastCalledWith("api", expect.objectContaining({ untilId: "100" }));
+        expect(timeline.current?.notifications.slice(-2)).toMatchObject([{ id: "99" }, { id: "98" }]);
+      },
+    );
+  }
+  it.each(["misskey", "mastodon"] as const)(
+    "merges %s live updates with initial and overlapping pages",
+    async (type) => {
+      const { timeline } = setup(type);
+      let finish!: (result: unknown) => void;
+      invoke.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+      const initial = timeline.fetchInitialPosts();
+      timeline.addNewPost({ id: "102" } as DotEPost);
+      finish({ ok: true, data: [{ id: "101" }] });
+      await initial;
+      expect(timeline.current?.posts.map(({ id }) => id)).toEqual(["102", "101"]);
+      const newer = timeline.fetchDiffPosts();
+      timeline.addNewPost({ id: "104" } as DotEPost);
+      timeline.addNewPost({ id: "105" } as DotEPost);
+      finish({ ok: true, data: [{ id: "104" }, { id: "103" }] });
+      await newer;
+      expect(timeline.current?.posts.map(({ id }) => id)).toEqual(["105", "104", "103", "102", "101"]);
+      expect(timeline.newestServerPostId()).toBe("105");
+    },
+  );
+
+  it.each(["misskey", "mastodon"] as const)(
+    "retries an empty %s timeline without concurrent initial loads",
+    async (type) => {
+      const { timeline, root, complete } = setup(type);
+      root.timelines[0].posts = [];
+      const first = timeline.fetchInitialPosts();
+      await timeline.fetchDiffPosts();
+      expect(invoke).toHaveBeenCalledOnce();
+      complete(false);
+      await first;
+      invoke.mockResolvedValue({ ok: true, data: [] });
+      await timeline.fetchDiffPosts();
+      expect(timeline.current?.initialLoadState).toBe("ready");
+      invoke.mockResolvedValue({ ok: true, data: [{ id: "new" }] });
+      await timeline.fetchDiffPosts();
+      expect(timeline.current?.posts[0].id).toBe("new");
+    },
+  );
+
+  it("loads older Mastodon notifications into the notification list and stops on a repeated page", async () => {
+    const { pagination, timeline } = setup("mastodon", true);
+    invoke.mockResolvedValue({ ok: true, data: [{ id: "100", created_at: "2026-12-01T00:00:00Z" }] });
+    timeline.setNotifications([
+      { id: "101", created_at: "2026-12-02T00:00:00Z" },
+    ] as import("@/types/mastodon").MastodonNotification[]);
+    await pagination.readmore();
+    await pagination.readmore();
+    expect(invoke.mock.calls.map(([, params]) => params.untilId)).toEqual(["101", "100"]);
+    expect(timeline.current?.posts).toEqual([]);
+    expect(timeline.current?.notifications).toHaveLength(2);
+    expect(pagination.canReadmore.value).toBe(false);
+  });
+
+  it.each(["misskey", "mastodon"] as const)("loads inactive %s account choices using its credentials", async (type) => {
+    setup(type);
+    invoke.mockResolvedValue({ ok: true, data: [] });
+    if (type === "mastodon") await useMastodonStore().getList("bob");
+    else {
+      await useMisskeyStore().getFollowedChannels("bob");
+      await useMisskeyStore().getMyAntennas("bob");
+      await useMisskeyStore().getUserLists("bob");
+    }
+    expect(invoke).toHaveBeenCalledTimes(type === "misskey" ? 3 : 1);
+    for (const [, params] of invoke.mock.calls)
+      expect(params).toMatchObject({ token: "bob-token", instanceUrl: "https://2.example.test" });
   });
 });

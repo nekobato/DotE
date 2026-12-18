@@ -1,6 +1,8 @@
 import { MastodonNotification, MastodonToot } from "@/types/mastodon";
 import { ipcInvoke } from "@/utils/ipc";
+import { timelineSourceKey } from "@/utils/timelineSettings";
 import { summarizeDiagnosticError } from "@shared/diagnostics";
+import { misskeyProfile } from "@shared/misskey-account";
 import type { MisskeyEntities, MisskeyNote } from "@shared/types/misskey";
 import type { InstanceStore, Settings, Timeline, User } from "@shared/types/store";
 import { defineStore } from "pinia";
@@ -134,10 +136,43 @@ export const useStore = defineStore("store", {
         // An unresponsive server must not delay another account's timeline or Settings.
         void this.initMisskeyEmojis();
         void this.initInstanceMeta();
+        for (const user of this.users) {
+          if (
+            !user.misskey &&
+            this.instances.some((instance) => instance.id === user.instanceId && instance.type === "misskey")
+          ) {
+            void this.refreshMisskeyProfile(user);
+          }
+        }
         console.info("[store] init:done");
       } catch (error) {
         console.error("[store] init:failed", summarizeDiagnosticError(error));
         throw error;
+      }
+    },
+    /** Backfill legacy profiles without delaying startup or guessing an ID from a display name. */
+    async refreshMisskeyProfile(user: User) {
+      const { id, token, instanceId } = user;
+      const instance = this.instances.find((item) => item.id === instanceId);
+      if (!token || instance?.type !== "misskey") return;
+      const instanceUrl = instance.url;
+      /** Ignore responses for an account that has since been removed or reconnected. */
+      const current = () =>
+        this.instances.some((item) => item.id === instanceId && item.url === instanceUrl && item.type === "misskey") &&
+        this.users.find((item) => item.id === id && item.instanceId === instanceId && item.token === token);
+      try {
+        const result = await ipcInvoke("api", { method: "misskey:getI", instanceUrl, token });
+        if (!current()) return;
+        const profile = result.ok && misskeyProfile(result.data);
+        if (!profile) throw new Error("Misskeyのアカウント情報が不完全です");
+        await ipcInvoke("db:upsert-user", { id, instanceId, ...profile });
+        const active = current();
+        if (active) Object.assign(active, profile);
+      } catch {
+        if (current())
+          this.errors.push({
+            message: `${user.name} のアカウント情報を確認できませんでした。次回起動時に再試行します。`,
+          });
       }
     },
     async initUsers() {
@@ -275,7 +310,19 @@ export const useStore = defineStore("store", {
       console.info("[store] initTimelines:start");
       try {
         const timelines = await ipcInvoke("db:get-timeline-all");
-        this.$state.timelines = timelines.map(toTimelineStore);
+        const active = this.timelines.find((item) => item.available);
+        this.$state.timelines = timelines.map((timeline) => {
+          if (!active || !timeline.available || timelineSourceKey(active) !== timelineSourceKey(timeline)) {
+            return toTimelineStore(timeline);
+          }
+          // In-flight responses and live events are bound to this exact object.
+          active.lastReadId = timeline.lastReadId;
+          active.lastReadAt = timeline.lastReadAt;
+          active.lastReadNotificationId = timeline.lastReadNotificationId;
+          active.lastReadNotificationAt = timeline.lastReadNotificationAt;
+          active.options = timeline.options;
+          return active;
+        });
         console.info("[store] initTimelines:done", { count: this.$state.timelines.length });
       } catch (error) {
         console.error("[store] initTimelines:failed", error);

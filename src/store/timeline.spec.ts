@@ -2,12 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { nextTick } from "vue";
 import { useNotificationReadSync } from "@/composables/useNotificationReadSync";
-import type { InstanceStore, InstanceType } from "@shared/types/store";
+import { resolveNotificationId } from "@/utils/notifications";
+import type { ChannelName, InstanceStore, InstanceType, Timeline } from "@shared/types/store";
 import type { BlueskyNotification } from "@/types/bluesky";
 import type { MastodonNotification } from "@/types/mastodon";
 import type { MisskeyEntities } from "@shared/types/misskey";
 import { useStore, type TimelineStore } from ".";
 import { useTimelineStore } from "./timeline";
+import { useUsersStore } from "./users";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@/utils/ipc", () => ({ ipcInvoke: invoke }));
@@ -84,6 +86,236 @@ afterEach(() => {
 });
 
 const platforms = ["misskey", "mastodon", "bluesky"] as const;
+
+describe("adding a timeline in settings", () => {
+  it("assigns the first home to the newly registered account when older accounts have no timelines", async () => {
+    const { root, store } = setup("misskey", "first");
+    root.timelines = [];
+    const instance = {
+      id: "server",
+      name: "Server",
+      url: "https://server.example",
+      type: "mastodon" as const,
+      iconUrl: "",
+    };
+    root.instances.push({ ...instance, mastodon: { clientName: "DotE", meta: null } });
+    const user = { id: "new", instanceId: instance.id, name: "Bob", token: "test", avatarUrl: "" };
+    let saved: Timeline | undefined;
+    invoke.mockImplementation(async (event, payload) => {
+      if (event === "db:upsert-user") return user;
+      if (event === "db:get-users") return [...root.users, user];
+      if (event === "db:get-instance-all") return root.instances;
+      if (event === "db:set-timeline") return (saved = { ...payload, id: "home" });
+      if (event === "db:get-timeline-all") return [saved];
+      throw new Error(event);
+    });
+    await useUsersStore().createUser({
+      name: user.name,
+      token: user.token,
+      avatarUrl: "",
+      instanceUrl: instance.url,
+      instanceType: instance.type,
+    });
+    expect(store.current).toMatchObject({ userId: user.id, channel: "mastodon:homeTimeline", available: true });
+  });
+
+  it.each(platforms)("creates the selected %s account's home even when its timeline is not first", async (type) => {
+    setup("misskey", "first", false);
+    const { root, store } = setup(type, "selected");
+    const expected = {
+      userId: "selected",
+      channel: `${type}:homeTimeline`,
+      options: {},
+      updateInterval: 60_000,
+      available: false,
+    };
+    invoke.mockImplementationOnce(async (_, timeline) => ({ ...timeline, id: "new" }));
+
+    await store.createHomeTimeline("selected");
+
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("db:set-timeline", expected);
+    expect(root.timelines[2]).toMatchObject({ ...expected, id: "new" });
+    expect(store.current?.id).toBe("selected");
+  });
+
+  it.each(["user", "instance"])("skips saving when the selected %s is missing", async (missing) => {
+    setup("misskey", "first", false);
+    const { root, store } = setup("mastodon", "selected");
+    if (missing === "user") root.users.pop();
+    else root.instances.pop();
+
+    await expect(store.createHomeTimeline("selected")).rejects.toThrow("アカウント");
+
+    expect(invoke).not.toHaveBeenCalled();
+    expect(root.timelines).toHaveLength(2);
+  });
+
+  it("creates the first home for the chosen account and can retry a failed save", async () => {
+    const { root, store } = setup("misskey", "a");
+    setup("mastodon", "b", false);
+    root.timelines = [];
+    invoke
+      .mockRejectedValueOnce(new Error("disk full"))
+      .mockImplementationOnce(async (_, row) => ({ ...row, id: "new" }));
+    await expect(store.createHomeTimeline("b")).rejects.toThrow("disk full");
+    expect(root.timelines).toEqual([]);
+    await store.createHomeTimeline("b");
+    expect(store.current).toMatchObject({ id: "new", userId: "b", channel: "mastodon:homeTimeline", available: true });
+    expect(store.isTimelineAvailable).toBe(true);
+  });
+});
+
+describe("Bluesky read state", () => {
+  it("agrees on the badge and highlighted rows with a legacy local marker and a remote read", () => {
+    const { store, timeline } = setup("bluesky");
+    const marker = timeline.notifications[0] as BlueskyNotification;
+    const items = [
+      { ...marker, uri: "at://new" },
+      { ...marker, uri: "at://remote", isRead: true },
+      marker,
+      { ...marker, uri: "at://older" },
+    ];
+    timeline.lastReadNotificationId = resolveNotificationId(marker);
+    store.setNotifications(items);
+    expect(store.currentNotificationUnreadCount).toBe(1);
+    expect(items.map((item) => store.isCurrentNotificationUnread(item))).toEqual([true, false, false, false]);
+  });
+});
+
+describe("active timeline lifetime", () => {
+  it("waits for selection persistence and ignores repeated selections", async () => {
+    const { store } = setup("misskey");
+    const { timeline } = setup("misskey", "b", false);
+    timeline.readmoreLocked = true;
+    const save = deferred();
+    invoke.mockReturnValueOnce(save.promise);
+    const switching = store.changeActiveTimeline(1);
+    await nextTick();
+    expect(store.current?.id).toBe("a");
+    save.resolve(undefined);
+    await switching;
+    const selected = store.current;
+    expect(selected?.id).toBe("b");
+    expect(selected?.readmoreLocked).toBe(false);
+    expect(selected?.notifications).toEqual([]);
+    store.addNewNotification({ id: "arrival", type: "follow", user: {} } as MisskeyEntities.Notification);
+    await store.changeActiveTimeline(1);
+    expect(store.current).toBe(selected);
+    expect(store.current?.notifications).toMatchObject([{ id: "arrival" }]);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("db:select-timeline", { id: "b" });
+  });
+
+  it("preserves the previous stream and arrivals on failure and accepts a retry", async () => {
+    const { store, timeline } = setup("misskey");
+    setup("misskey", "b", false);
+    invoke.mockRejectedValueOnce(new Error("disk full"));
+    const switching = store.changeActiveTimeline(1);
+    store.addNewNotification({ id: "arrival", type: "follow", user: {} } as MisskeyEntities.Notification);
+    await expect(switching).rejects.toThrow("disk full");
+    expect(store.current).toBe(timeline);
+    expect(store.current?.notifications[0]).toMatchObject({ id: "arrival" });
+    await store.changeActiveTimeline(1);
+    expect(store.current?.id).toBe("b");
+  });
+
+  it.each([false, true])("repairs a selection with both available flags set to %s", async (available) => {
+    const { store, root } = setup("misskey", "a", available);
+    setup("mastodon", "b", available);
+    expect(store.isTimelineAvailable).toBe(false);
+    await store.changeActiveTimeline(1);
+    expect(store.isTimelineAvailable).toBe(true);
+    expect(root.timelines.map((row) => row.available)).toEqual([false, true]);
+  });
+
+  it("keeps the last requested selection during rapid changes, even after a failure", async () => {
+    const { store } = setup("misskey");
+    setup("misskey", "b", false);
+    invoke.mockRejectedValueOnce(new Error("disk full"));
+    const changes = [1, 1, 0].map((index) => store.changeActiveTimeline(index));
+    expect((await Promise.allSettled(changes)).map((result) => result.status)).toEqual([
+      "rejected",
+      "fulfilled",
+      "fulfilled",
+    ]);
+    expect(store.current?.id).toBe("a");
+    expect(invoke.mock.calls.map(([, row]) => row.id)).toEqual(["b", "b", "a"]);
+  });
+
+  it("retains the active feed across a settings reload but resets it for a new query", async () => {
+    const { root, store, timeline } = setup("misskey");
+    timeline.channel = "misskey:search";
+    timeline.options = { query: "one" };
+    const saved = { id: "a", userId: "a", channel: timeline.channel, available: true, updateInterval: 60000 };
+    invoke.mockResolvedValueOnce([{ ...saved, options: { query: "one" }, lastReadId: "new" }]);
+    await root.initTimelines();
+    expect(store.current).toBe(timeline);
+    expect(store.current?.lastReadId).toBe("new");
+    invoke.mockResolvedValueOnce([{ ...saved, options: { query: "two" } }]);
+    await root.initTimelines();
+    expect(store.current).not.toBe(timeline);
+    expect(store.current?.options.query).toBe("two");
+    expect(store.current?.notifications).toEqual([]);
+  });
+});
+
+describe("settings ownership and required options", () => {
+  it("requires a selected timeline, account and instance before leaving settings", () => {
+    const { root, store, timeline } = setup("misskey", "a", false);
+    expect(store.isTimelineAvailable).toBe(false);
+    timeline.available = true;
+    expect(store.isTimelineAvailable).toBe(true);
+    const instances = root.instances;
+    root.instances = [];
+    expect(store.isTimelineAvailable).toBe(false);
+    root.instances = instances;
+    root.users = [];
+    expect(store.isTimelineAvailable).toBe(false);
+  });
+
+  it.each([
+    ["misskey:channel", "channelId"],
+    ["misskey:userList", "listId"],
+    ["misskey:antenna", "antennaId"],
+    ["misskey:search", "query"],
+    ["misskey:hashtag", "tag"],
+    ["mastodon:hashtag", "tag"],
+    ["mastodon:list", "listId"],
+  ] as const)("does not open %s until %s is configured", (channel: ChannelName, key: keyof Timeline["options"]) => {
+    const { timeline, store } = setup(channel.startsWith("mastodon") ? "mastodon" : "misskey");
+    timeline.channel = channel;
+    timeline.options = { [key]: "  " };
+    expect(store.isTimelineAvailable).toBe(false);
+    timeline.options = { [key]: "chosen" };
+    expect(store.isTimelineAvailable).toBe(true);
+  });
+
+  it("clears the previous owner's position and ignores a read that completes after reassignment", async () => {
+    const { timeline, store } = setup("mastodon", "a");
+    setup("mastodon", "b", false);
+    timeline.lastReadNotificationId = "5";
+    timeline.lastReadNotificationAt = "2020-01-01T00:00:00Z";
+    const pending = deferred();
+    let saved: Timeline = timeline;
+    invoke.mockImplementation(async (event, value) => {
+      if (event === "api") return pending.promise;
+      if (event === "db:set-timeline") saved = value;
+      if (event === "db:get-timeline-all") return [saved];
+    });
+    const read = store.markCurrentNotificationsAsRead();
+    expect(invoke).toHaveBeenCalledWith("api", expect.objectContaining({ token: "token-a" }));
+    await store.updateTimeline({ ...timeline, userId: "b", channel: "mastodon:homeTimeline" });
+    await store.updateTimeline({ ...store.current!, channel: "mastodon:notifications" });
+    pending.resolve({ ok: true });
+    await read;
+    expect(saved.userId).toBe("b");
+    expect(saved.lastReadNotificationId).toBeUndefined();
+    expect(saved.lastReadNotificationAt).toBeUndefined();
+    store.setMastodonNotificationReadMarker("a", "1");
+    store.setNotifications([{ id: "2", created_at: "2026-12-17T00:00:00Z" } as MastodonNotification]);
+    expect(store.currentNotificationUnreadCount).toBe(1);
+  });
+});
+
 describe("notification read synchronization", () => {
   it.each(platforms)("does not skip the destination while %s is still pending", async (type) => {
     const { root, timeline: a, store } = setup(type);
@@ -196,7 +428,7 @@ describe("notification read synchronization", () => {
     if (type === "bluesky") expect((timeline.notifications[0] as BlueskyNotification).isRead).toBe(false);
   });
 
-  it.each(platforms)("serializes %s marker persistence with a concurrent selection save", async (type) => {
+  it.each(platforms)("keeps %s markers and selection independent during concurrent writes", async (type) => {
     const { root, store } = setup(type);
     setup(type, "b", false);
     const persisted = new Map(root.timelines.map((item) => [item.id, JSON.parse(JSON.stringify(item))]));
@@ -209,7 +441,10 @@ describe("notification read synchronization", () => {
           firstSave = false;
           await save.promise;
         }
-        persisted.set(payload.id, JSON.parse(JSON.stringify(payload)));
+        persisted.set(payload.id, { ...payload, available: persisted.get(payload.id).available });
+      }
+      if (event === "db:select-timeline") {
+        for (const row of persisted.values()) row.available = row.id === payload.id;
       }
       if (event === "db:get-timeline-all") return [...persisted.values()];
     });

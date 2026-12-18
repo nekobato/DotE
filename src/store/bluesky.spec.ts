@@ -109,6 +109,62 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 
+describe("Bluesky home and notification refreshes", () => {
+  it.each([10, 39, 40])("continues after the last displayed home post at limit %i", async (limit) => {
+    const { root, timeline, bluesky } = setup();
+    root.settings.maxPostCount = limit;
+    const entries = Array.from({ length: 60 }, (_, i) => ({
+      post: { ...post(), uri: postUri + i, indexedAt: new Date(Date.UTC(2026, 11, 17) - i * 1000).toISOString() },
+    }));
+    invoke.mockImplementation(async (_, { limit, cursor }) => {
+      const start = Number(cursor ?? 0);
+      return { ok: true, data: { feed: entries.slice(start, start + limit), cursor: String(start + limit) } };
+    });
+    await timeline.fetchInitialPosts();
+    await bluesky.fetchOlderPosts("bluesky:homeTimeline");
+    expect(root.timelines[0].posts.map(({ post }) => post.uri)).toEqual(
+      entries.slice(0, limit + 20).map(({ post }) => post.uri),
+    );
+  });
+
+  it.each(["bluesky:homeTimeline", "bluesky:notifications"] as const)(
+    "keeps the current %s page when a poll finishes during readmore",
+    async (channel) => {
+      const { root, timeline } = setup();
+      const active = root.timelines[0];
+      active.channel = channel;
+      const old = deferred();
+      invoke.mockReturnValueOnce(old.promise);
+      const pending = timeline.fetchInitialPosts();
+      timeline.startReadmore();
+      active.bluesky = { cursor: "older" };
+      old.resolve({ ok: true, data: { feed: [], notifications: [], cursor: "newer" } });
+      await pending;
+      await timeline.fetchInitialPosts();
+      expect(active.bluesky.cursor).toBe("older");
+      expect(invoke).toHaveBeenCalledOnce();
+      timeline.applyPendingNewPosts();
+      invoke.mockResolvedValueOnce({ ok: true, data: { feed: [], notifications: [], cursor: "fresh" } });
+      await timeline.fetchInitialPosts();
+      expect(active.bluesky.cursor).toBe("fresh");
+    },
+  );
+
+  it("ignores an older home response even if it arrives last", async () => {
+    const { root, timeline } = setup();
+    const old = deferred();
+    invoke
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce({ ok: true, data: { feed: [feed()], cursor: "new" } });
+    const pending = timeline.fetchInitialPosts();
+    await timeline.fetchInitialPosts();
+    old.resolve({ ok: true, data: { feed: [], cursor: "old" } });
+    await pending;
+    expect(root.timelines[0].posts).toHaveLength(1);
+    expect(root.timelines[0].bluesky?.cursor).toBe("new");
+  });
+});
+
 describe("Bluesky custom and search timelines", () => {
   const feedUri = "at://did:plc:author/app.bsky.feed.generator/picks";
   const numberedPost = (number: number) => ({ post: { ...post(), uri: `${postUri}-${number}` } });

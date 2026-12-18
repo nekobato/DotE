@@ -5,7 +5,8 @@ import { applicationArguments, secureApplicationWindow } from "./windowSecurity"
 
 const pageName = "/post";
 
-export function createPostWindow() {
+/** Keep ordinary close requests in the composer until shutdown has been approved. */
+export function createPostWindow(isQuitting: () => boolean) {
   const win = new BrowserWindow({
     x: 0,
     y: 0,
@@ -39,6 +40,7 @@ export function createPostWindow() {
   }
 
   win.on("close", (e) => {
+    if (isQuitting()) return;
     e.preventDefault();
     win.webContents.send("post:request-close");
   });

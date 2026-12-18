@@ -1,21 +1,22 @@
 import { useStore } from "@/store";
+import { useNotificationUnreadStore } from "@/store/notificationUnread";
+import { timelineSettingError } from "@/utils/timelineSettings";
 import { useTimelineStore } from "@/store/timeline";
 import { mastodonChannels } from "@/utils/mastodon";
-import { misskeyChannels, resolveMisskeyNote } from "@/utils/misskey";
+import { misskeyChannels } from "@/utils/misskey";
 import { useBlueskyPolling, useMastodonPolling, useMisskeyPolling } from "@/utils/polling";
 import { MisskeyStreamChannel, useMisskeyStream, webSocketState as misskeyWebSocketState } from "@/utils/misskeyStream";
 import { BlueskyChannelName, MastodonChannelName, MisskeyChannelName } from "@shared/types/store";
 import { blueskyChannels } from "@/utils/bluesky";
 import { nextTick, watch } from "vue";
 import { useMastodonStream } from "@/utils/mastodonStream";
-import { MisskeyNote } from "@shared/types/misskey";
 import { MastodonToot } from "@/types/mastodon";
 import { text2Speech } from "@/utils/text2Speech";
 import { useMisskeyStore } from "@/store/misskey";
 import { useMisskeyTimelineConnectionStore } from "@/store/misskeyTimelineConnection";
 import { useBlueskyStore } from "@/store/bluesky";
 import type { AppBskyFeedDefs } from "@atproto/api";
-import type { MisskeyNoteCommand } from "@shared/types/ipc";
+import type { MisskeyNoteCommand, MisskeyReaction } from "@shared/types/ipc";
 
 type TimelineAddPostPayload = {
   post: MastodonToot | AppBskyFeedDefs.FeedViewPost;
@@ -38,9 +39,30 @@ export function useStream() {
   let ipcDisposers: (() => void)[] = [];
   const reactionOperations = new Map<string, Promise<void>>();
 
+  const unread = useNotificationUnreadStore();
+  let activeTimeline: typeof timelineStore.current;
+
+  // Recover a missed notification when the account badge changes without a stream event.
+  watch(
+    () => unread.getUnreadCount(timelineStore.currentUser?.id),
+    (count) => {
+      if (count === undefined || !activeTimeline || activeTimeline !== timelineStore.current) return;
+      if (
+        timelineStore.isCurrentNotificationTimeline &&
+        timelineStore.currentInstance?.type !== "bluesky" &&
+        count !== timelineStore.currentNotificationUnreadCount
+      )
+        void timelineStore.fetchDiffPosts();
+    },
+  );
+
   const misskeyStream = useMisskeyStream({
     onChannel: (event, data) => {
+      if (timelineStore.current !== activeTimeline) return;
       switch (event) {
+        case "notification":
+          if (timelineStore.current?.channel === "misskey:notifications") timelineStore.addNewNotification(data.body);
+          break;
         case "note":
           timelineStore.addNewPost(data.body);
           if (store.settings.text2Speech.enabled) {
@@ -48,7 +70,7 @@ export function useStream() {
           }
           break;
         default:
-          console.warn("unhandled note", data);
+          // The main channel also emits unrelated account events.
           break;
       }
     },
@@ -75,6 +97,7 @@ export function useStream() {
       await misskeyStore.addEmoji(data.body.emoji);
     },
     onReconnect: () => {
+      void misskeyStore.refreshUnconfirmedReactions();
       timelineStore.fetchDiffPosts();
     },
   });
@@ -99,6 +122,10 @@ export function useStream() {
   });
 
   const mastodonStream = useMastodonStream({
+    onNotification: (notification) => {
+      if (activeTimeline === timelineStore.current && timelineStore.current?.channel === "mastodon:notifications")
+        timelineStore.addNewNotification(notification);
+    },
     onUpdate: (toot) => {
       timelineStore.addNewPost(toot);
     },
@@ -130,55 +157,22 @@ export function useStream() {
     ipcDisposers = [];
   };
 
-  /**
-   * Run reaction operations for the same note sequentially.
-   */
-  const enqueueReactionOperation = (postId: string, operation: () => Promise<void>) => {
-    const previous = reactionOperations.get(postId) ?? Promise.resolve();
+  /** Serialize edits to the same account's reaction, including a delete followed by a create. */
+  const enqueueReactionOperation = (data: MisskeyReaction) => {
+    const key = JSON.stringify([data.userId, data.instanceUrl, data.postId]);
+    const previous = reactionOperations.get(key) ?? Promise.resolve();
     const next = previous
-      .catch(() => undefined)
-      .then(operation)
+      .then(async () => {
+        await misskeyStore.toggleMyReaction(data);
+      })
       .catch((error) => {
-        store.$state.errors.push({
-          message: `${postId}へのリアクション失敗`,
-        });
+        store.errors.push({ message: `${data.postId}へのリアクション失敗` });
         console.error("Misskey reaction operation failed", error);
       })
       .finally(() => {
-        if (reactionOperations.get(postId) === next) {
-          reactionOperations.delete(postId);
-        }
+        if (reactionOperations.get(key) === next) reactionOperations.delete(key);
       });
-
-    reactionOperations.set(postId, next);
-  };
-
-  /**
-   * Apply a Misskey reaction click against the active timeline.
-   */
-  const handleMisskeyReaction = async (data: { postId: string; reaction: string }) => {
-    const posts = timelineStore.current?.posts as MisskeyNote[] | undefined;
-    if (!posts) return;
-    const post = posts.find((post) => post.id === data.postId);
-    if (!post) return;
-
-    const targetPost = resolveMisskeyNote(post);
-    const userId = timelineStore.currentUser?.id;
-    if (!userId) return;
-
-    // 既にreactionがある場合
-    if (targetPost.myReaction) {
-      // 同じリアクションの場合はリアクションを削除するということ
-      if (targetPost.myReaction === data.reaction) {
-        await misskeyStore.deleteMyReaction(targetPost.id, { userId });
-        return;
-      }
-
-      // 違うリアクションの場合は、まず削除してから新しいリアクションを追加する
-      await misskeyStore.deleteMyReaction(targetPost.id, { reportError: false, userId });
-    }
-
-    await misskeyStore.createMyReaction(targetPost.id, data.reaction, { userId });
+    reactionOperations.set(key, next);
   };
 
   /**
@@ -198,8 +192,8 @@ export function useStream() {
     );
 
     addIpcDisposer(
-      window.ipc?.on("main:reaction", (_, data: { postId: string; reaction: string }) => {
-        enqueueReactionOperation(data.postId, () => handleMisskeyReaction(data));
+      window.ipc?.on("main:reaction", (_, data: MisskeyReaction) => {
+        enqueueReactionOperation(data);
       }),
     );
 
@@ -265,80 +259,40 @@ export function useStream() {
 
   // ストリーム初期化関数
   const initStream = () => {
-    if (!timelineStore.currentInstance || !timelineStore.current || !timelineStore.currentUser) return;
+    disconnectAllStreams();
     const current = timelineStore.current;
-
-    // reset stream
-    misskeyStream.disconnect();
-    misskeyPolling.stopPolling();
-    mastodonStream.disconnect();
-    mastodonPolling.stopPolling();
-    blueskyPolling.stopPolling();
-    stopMisskeyHealthCheck();
-    misskeyTimelineConnectionStore.reset();
+    if (!timelineStore.currentInstance || !current || !timelineStore.currentUser || timelineSettingError(current))
+      return;
+    activeTimeline = current;
 
     if (current.channel !== "mastodon:bookmarks" && mastodonChannels.includes(current.channel as MastodonChannelName)) {
-      if (current.channel === "mastodon:list" && !current.options?.listId) {
-        store.$state.errors.push({
-          message: `リストの指定がありません。設定でやっていってください`,
-        });
-        return;
-      }
-
       mastodonStream.connect({
         host: timelineStore.currentInstance.url.replace(/https?:\/\//, ""),
         channel: current.channel as MastodonChannelName,
+        listId: current.options?.listId,
+        tag: current.options?.tag,
         token: timelineStore.currentUser.token,
       });
       if (current.channel !== "mastodon:notifications") {
-        mastodonPolling.startPolling(timelineStore.current.updateInterval);
+        mastodonPolling.startPolling(current.updateInterval);
       }
     }
 
     if (misskeyChannels.includes(current.channel as MisskeyChannelName)) {
-      if (current.channel === "misskey:channel" && !current.options?.channelId) {
-        store.$state.errors.push({
-          message: `チャンネルの指定がありません。設定でやっていってください`,
-        });
-        return;
-      }
-
-      if (current.channel === "misskey:antenna" && !current.options?.antennaId) {
-        store.$state.errors.push({
-          message: `アンテナの指定がありません。設定でやっていってください`,
-        });
-        return;
-      }
-
-      if (current.channel === "misskey:userList" && !current.options?.listId) {
-        store.$state.errors.push({
-          message: `リストの指定がありません。設定でやっていってください`,
-        });
-        return;
-      }
-
-      if (current.channel === "misskey:hashtag" && !current.options?.tag) {
-        store.$state.errors.push({
-          message: `検索タグがありません。設定でやっていってください`,
-        });
-        return;
-      }
-
-      if (current.channel === "misskey:search" && !current.options?.query) {
-        store.$state.errors.push({
-          message: `検索文字列がありません。設定でやっていってください`,
-        });
-        return;
-      }
-
-      if (timelineStore.current.channel === "misskey:search") {
-        misskeyTimelineConnectionStore.startPolling(timelineStore.current.updateInterval);
-        misskeyPolling.startPolling(timelineStore.current.updateInterval);
+      void misskeyStore.refreshUnconfirmedReactions();
+      if (current.channel === "misskey:search") {
+        misskeyTimelineConnectionStore.startPolling(current.updateInterval);
+        misskeyPolling.startPolling(current.updateInterval);
       } else {
         misskeyStream.connect({
           userId: timelineStore.currentUser.id,
           instanceUrl: timelineStore.currentInstance.url,
-          channel: current.channel.split(":")[1] as MisskeyStreamChannel,
+          channel:
+            current.channel === "misskey:socialTimeline"
+              ? "hybridTimeline"
+              : current.channel === "misskey:notifications"
+                ? "main"
+                : (current.channel.split(":")[1] as MisskeyStreamChannel),
           token: timelineStore.currentUser.token,
           channelId: current.options?.channelId,
           antennaId: current.options?.antennaId,
@@ -356,16 +310,17 @@ export function useStream() {
       current.updateInterval > 0
     ) {
       // Blueskyはストリーミングに対応していないため、ポーリングを使用
-      blueskyPolling.startPolling(timelineStore.current.updateInterval);
+      blueskyPolling.startPolling(current.updateInterval);
     }
 
     nextTick(() => {
-      timelineStore.fetchInitialPosts();
+      if (activeTimeline === current && timelineStore.current === current) void timelineStore.fetchInitialPosts();
     });
   };
 
   // ストリーム切断関数
   const disconnectAllStreams = () => {
+    activeTimeline = undefined;
     misskeyStream.disconnect();
     misskeyPolling.stopPolling();
     mastodonStream.disconnect();

@@ -1,35 +1,27 @@
 <script setup lang="ts">
-import { useStore } from "@/store";
-import { NewUser } from "@/store/users";
+import { misskeyProfile, type MisskeyAccount } from "@shared/misskey-account";
 import { doteMisskeyPermissionString } from "@/utils/dote";
 import { ipcInvoke, ipcSend } from "@/utils/ipc";
 import { Icon } from "@iconify/vue";
 import { ElInput } from "element-plus";
 import { nanoid } from "nanoid/non-secure";
-import { ref } from "vue";
-import type { ApiInvokeResult } from "@shared/types/ipc";
-
-const store = useStore();
+import { onBeforeUnmount, ref } from "vue";
 
 const emit = defineEmits<{
-  complete: [user: NewUser];
+  complete: [user: MisskeyAccount];
   close: [];
 }>();
 
 const instanceUrl = ref("");
 const sessionId = ref("");
 
-const unwrapApiResult = <T>(result: ApiInvokeResult<T>, message: string): T | undefined => {
-  if (!result.ok) {
-    store.$state.errors.push({
-      message,
-    });
-    console.error(message, result.error);
-    return undefined;
-  }
-  return result.data;
-};
+const checking = ref(false);
+const error = ref("");
+onBeforeUnmount(() => {
+  sessionId.value = "";
+});
 
+/** Build the authorization link for this session only. */
 const getMisskeyAuthUrl = (instanceUrl: string, sessionId: string) => {
   const url = new URL(`/miauth/${sessionId}`, instanceUrl);
   url.search = new URLSearchParams({
@@ -39,34 +31,51 @@ const getMisskeyAuthUrl = (instanceUrl: string, sessionId: string) => {
   return url.toString();
 };
 
+/** Separate a pending authorization from a transport error and a malformed approval. */
 const checkMiAuth = async () => {
-  const result = await ipcInvoke("api", {
-    method: "misskey:checkMiAuth",
-    instanceUrl: instanceUrl.value,
-    sessionId: sessionId.value,
-  });
-  const check = unwrapApiResult(result, `${instanceUrl.value}の認証失敗`);
-  if (!check) return;
-
-  emit("complete", {
-    name: check.user.name,
-    avatarUrl: check.user.avatarUrl,
-    token: check.token,
-    instanceUrl: instanceUrl.value,
-    instanceType: "misskey",
-  });
-
-  // 色々リセットするのが面倒なのでリロード
-  setTimeout(() => {
-    window.ipc.send("main:reload");
-  }, 100);
+  const session = sessionId.value;
+  if (!session || checking.value) return;
+  checking.value = true;
+  error.value = "";
+  try {
+    const result = await ipcInvoke("api", {
+      method: "misskey:checkMiAuth",
+      instanceUrl: instanceUrl.value,
+      sessionId: session,
+    });
+    if (session !== sessionId.value) return;
+    if (!result.ok) throw new Error("MiAuth request failed");
+    const check = result.data;
+    if (check?.ok === false) {
+      error.value = "認証が未完了です。ブラウザで許可した後、もう一度確認してください。";
+      return;
+    }
+    const profile = misskeyProfile(check?.user);
+    if (check?.ok !== true || typeof check.token !== "string" || !check.token.trim() || !profile) {
+      error.value = "認証情報が不足しています。戻って認証をやり直してください。";
+      return;
+    }
+    emit("complete", { ...profile, token: check.token, instanceUrl: instanceUrl.value });
+  } catch {
+    error.value = "サーバーと通信できませんでした。接続を確認して再試行してください。";
+  } finally {
+    checking.value = false;
+  }
 };
 
+/** Use the same server origin for browser authorization, verification and registration. */
 const openMisskeyAuthLink = () => {
-  sessionId.value = nanoid();
-  instanceUrl.value = /^https?:\/\//.test(instanceUrl.value) ? instanceUrl.value : "https://" + instanceUrl.value;
-  const url = getMisskeyAuthUrl(instanceUrl.value, sessionId.value);
-  ipcSend("open-url", { url });
+  const input = instanceUrl.value.trim();
+  error.value = "";
+  try {
+    const url = new URL(/^https?:\/\//i.test(input) ? input : "https://" + input);
+    instanceUrl.value = url.origin;
+    sessionId.value = nanoid();
+    ipcSend("open-url", { url: getMisskeyAuthUrl(url.origin, sessionId.value) });
+  } catch {
+    sessionId.value = "";
+    error.value = "サーバーのURLを確認してください。";
+  }
 };
 </script>
 
@@ -90,13 +99,16 @@ const openMisskeyAuthLink = () => {
     <!-- Confirm Auth -->
     <div class="dote-field-row as-thread indent-1 active" v-if="sessionId">
       <div class="content">
-        <span>認証できた？</span>
+        <span>ブラウザで認証を許可してください。</span>
       </div>
       <div class="actions">
         <button class="nn-button size-small action" @click="emit('close')">戻る</button>
-        <button class="nn-button size-small action" @click="checkMiAuth">認証した</button>
+        <button class="nn-button size-small action" :disabled="checking" @click="checkMiAuth">
+          {{ checking ? "確認中…" : error ? "再確認" : "認証した" }}
+        </button>
       </div>
     </div>
+    <p v-if="error" role="alert">{{ error }}</p>
   </div>
 </template>
 

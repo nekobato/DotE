@@ -39,6 +39,53 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe("main window startup", () => {
+  it("backfills legacy Misskey identities after startup and skips already identified accounts", async () => {
+    const store = setup(async () => ({}));
+    let complete!: (value: unknown) => void;
+    const pending = new Promise((resolve) => {
+      complete = resolve;
+    });
+    const legacy = { id: "local", instanceId: "k", token: "original", name: "Nickname", avatarUrl: "" };
+    const known = { ...legacy, id: "known", misskey: { id: "verified", username: "bob", name: null } };
+    const original = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (event, data) => {
+      if (event === "db:get-users") return [legacy, known];
+      if (event === "api" && data.method === "misskey:getI") return pending;
+      if (event === "db:upsert-user") return { ...legacy, ...data };
+      return original(event, data);
+    });
+    await store.init();
+    expect(store.users[0].misskey).toBeUndefined();
+    expect(invoke.mock.calls.filter(([, data]) => data?.method === "misskey:getI")).toHaveLength(1);
+    const misskey = { id: "author", username: "alice", name: null };
+    complete({ ok: true, data: { ...misskey, avatarUrl: "https://k.example/avatar" } });
+    await vi.waitFor(() => expect(store.users[0].misskey).toEqual(misskey));
+    expect(invoke).toHaveBeenCalledWith("db:upsert-user", {
+      id: "local",
+      instanceId: "k",
+      name: "alice",
+      avatarUrl: "https://k.example/avatar",
+      misskey,
+    });
+    expect(store.users[1]).toEqual(known);
+  });
+
+  it("leaves legacy credentials intact on lookup failure and ignores a reply after reconnection", async () => {
+    const store = setup(async () => ({}));
+    await store.initInstances();
+    const legacy = { id: "local", instanceId: "k", token: "old", name: "Name", avatarUrl: "" };
+    store.users = [{ ...legacy }];
+    invoke.mockRejectedValueOnce(new Error("offline"));
+    await store.refreshMisskeyProfile(store.users[0]);
+    expect(store.users[0]).toEqual(legacy);
+    invoke.mockResolvedValueOnce({ ok: true, data: { id: "stale", username: "alice", name: null } });
+    const pending = store.refreshMisskeyProfile(store.users[0]);
+    store.users[0].token = "other";
+    await pending;
+    expect(invoke.mock.calls.some(([name]) => name === "db:upsert-user")).toBe(false);
+    expect(store.users[0].misskey).toBeUndefined();
+  });
+
   it("opens the saved timeline before remote emoji and metadata requests settle, then applies their results", async () => {
     let release!: () => void;
     const pending = new Promise<void>((resolve) => (release = resolve));

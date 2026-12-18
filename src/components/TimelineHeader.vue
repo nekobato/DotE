@@ -388,10 +388,15 @@ const headerActionButtons = computed<HeaderActionButton[]>(() => {
   ];
 });
 
+/** Retain the current view and allow another selection if saving fails. */
 const changeTimeline = async (index: number) => {
-  emit("selectTimeline");
   isDetailVisible.value = false;
-  await timelineStore.changeActiveTimeline(index);
+  try {
+    await timelineStore.changeActiveTimeline(index);
+    emit("selectTimeline");
+  } catch {
+    store.errors.push({ message: "タイムラインを切り替えられませんでした。もう一度選択してください" });
+  }
 };
 
 watch(

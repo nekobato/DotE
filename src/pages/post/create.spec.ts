@@ -1,16 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
-import { compile, createRenderer, h, nextTick, ref, ssrContextKey, type App } from "vue";
+import { compile, createRenderer, h, nextTick, ref, ssrContextKey, type App, type SetupContext } from "vue";
 import { compileScript, parse } from "vue/compiler-sfc";
+import type { MastodonToot } from "@/types/mastodon";
 import Composer from "./create.vue";
+import PostWindow from "../post.vue";
 
 // The Node test configuration compiles SFCs for SSR; use the same template for the host renderer.
-const { descriptor } = parse(readFileSync(new URL("./create.vue", import.meta.url), "utf8"));
-Composer.render = compile(descriptor.template!.content, {
-  prefixIdentifiers: true,
-  hoistStatic: false,
-  bindingMetadata: compileScript(descriptor, { id: "composer-test" }).bindings,
-});
+for (const [component, path] of [
+  [Composer, "./create.vue"],
+  [PostWindow, "../post.vue"],
+] as const) {
+  const { descriptor } = parse(readFileSync(new URL(path, import.meta.url), "utf8"));
+  component.render = compile(descriptor.template!.content, {
+    prefixIdentifiers: true,
+    hoistStatic: false,
+    bindingMetadata: compileScript(descriptor, { id: path }).bindings,
+  });
+}
 
 const { ipcInvoke, ipcSend, getPathForFile } = vi.hoisted(() => ({
   ipcInvoke: vi.fn(),
@@ -18,6 +25,24 @@ const { ipcInvoke, ipcSend, getPathForFile } = vi.hoisted(() => ({
   getPathForFile: vi.fn(),
 }));
 vi.mock("@/utils/ipc", () => ({ ipcInvoke, ipcSend, getPathForFile }));
+vi.mock("@/components/Header.vue", () => ({ default: { render: () => null } }));
+vi.mock("@/components/layouts/WithHeader.vue", () => ({
+  default: {
+    setup:
+      (_: unknown, { slots }: SetupContext) =>
+      () =>
+        slots.default?.(),
+  },
+}));
+vi.mock("vue-router", () => ({
+  useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
+  RouterView: {
+    setup:
+      (_: unknown, { slots }: SetupContext) =>
+      () =>
+        slots.default?.({ Component: Composer }),
+  },
+}));
 vi.mock("@/components/PostItem/BlueskyPost.vue", () => ({ default: { render: () => null } }));
 vi.mock("@/components/PostItem/MastodonToot.vue", () => ({ default: { render: () => null } }));
 vi.mock("@/components/PostItem/MisskeyNote.vue", () => ({ default: { render: () => null } }));
@@ -171,17 +196,21 @@ beforeEach(() => {
 afterEach(() => {
   if (mounted) app?.unmount();
   mounted = false;
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
-async function mount(data: Record<string, unknown> = {}) {
+/** Optionally include the post window to exercise the actual close and quit IPC listeners. */
+async function mount(data: Record<string, unknown> = {}, { withWindow = false } = {}) {
   const payload = ref<InstanceType<typeof Composer>["$props"]["data"]>({
     timelineId: "timeline",
     userId: "user",
     ...data,
   });
   const root = node("root");
-  app = renderer.createApp({ setup: () => () => h(Composer, { data: payload.value }) });
+  app = withWindow
+    ? renderer.createApp(PostWindow)
+    : renderer.createApp({ setup: () => () => h(Composer, { data: payload.value }) });
   app.provide(ssrContextKey, { modules: new Set() });
   app.mount(root);
   mounted = true;
@@ -264,6 +293,113 @@ async function attach(composer: Awaited<ReturnType<typeof mount>>) {
     .find((node) => node.props.class === "file-input")
     .props.onChange({ target: { files: [new File(["image"], "image.png", { type: "image/png" })], value: "" } });
 }
+
+describe("post window shutdown", () => {
+  /** Connect the real window and composer to an in-memory IPC channel. */
+  async function mountWindow() {
+    type Listener = (event: unknown, data: { requestId: number }) => Promise<void>;
+    const listeners = new Map<string, Listener>();
+    vi.stubGlobal("window", {
+      ipc: {
+        on(name: string, listener: Listener) {
+          listeners.set(name, listener);
+          return () => listeners.delete(name);
+        },
+      },
+    });
+    const composer = await mount({}, { withWindow: true });
+    return {
+      composer,
+      quit: (requestId: number) => listeners.get("post:prepare-quit")!(undefined, { requestId }),
+    };
+  }
+
+  it("retains the last edit on disk failure and acknowledges a successful retry", async () => {
+    const { composer, quit } = await mountWindow();
+    composer.body().props["onUpdate:modelValue"]("最後の変更");
+    await nextTick();
+    ipcInvoke.mockRejectedValueOnce(new Error("disk full"));
+    await quit(41);
+    expect(ipcSend).toHaveBeenCalledExactlyOnceWith("post:quit-result", { requestId: 41, status: "failed" });
+    expect(composer.body().value).toBe("最後の変更");
+    await quit(42);
+    expect(ipcInvoke).toHaveBeenLastCalledWith(
+      "post:draft",
+      expect.objectContaining({
+        action: "save",
+        content: expect.objectContaining({ text: "最後の変更" }),
+      }),
+    );
+    expect(ipcSend).toHaveBeenLastCalledWith("post:quit-result", { requestId: 42, status: "saved" });
+  });
+
+  it("waits for slow attachment reads and saves the final bytes before permitting shutdown", async () => {
+    const { composer, quit } = await mountWindow();
+    vi.useFakeTimers();
+    let finishRead!: () => void;
+    vi.stubGlobal("FileReader", function FileReader(this: { onload: () => void }) {
+      return Object.assign(this, {
+        result: "data:image/png;base64,aW1hZ2U=",
+        readAsDataURL: () => {
+          finishRead = () => this.onload();
+        },
+      });
+    });
+    const reading = attach(composer);
+    const pending = quit(51);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(ipcSend).not.toHaveBeenCalled();
+    finishRead();
+    await reading;
+    await pending;
+    expect(ipcInvoke).toHaveBeenLastCalledWith(
+      "post:draft",
+      expect.objectContaining({
+        action: "save",
+        content: expect.objectContaining({
+          attachments: [expect.objectContaining({ fileDataBase64: "aW1hZ2U=" })],
+        }),
+      }),
+    );
+    expect(ipcSend).toHaveBeenCalledExactlyOnceWith("post:quit-result", { requestId: 51, status: "saved" });
+  });
+
+  it("also waits for a file selected while a disk write is already pending", async () => {
+    const { composer, quit } = await mountWindow();
+    const save = deferred();
+    const read = deferred();
+    vi.stubGlobal("FileReader", function FileReader(this: { onload: () => void }) {
+      return Object.assign(this, {
+        result: "data:image/png;base64,aW1hZ2U=",
+        readAsDataURL: () => void read.promise.then(() => this.onload()),
+      });
+    });
+    composer.body().props["onUpdate:modelValue"]("本文");
+    await nextTick();
+    ipcInvoke.mockReturnValueOnce(save.promise);
+    const pending = quit(52);
+    expect(ipcInvoke).toHaveBeenLastCalledWith("post:draft", expect.objectContaining({ action: "save" }));
+    const reading = attach(composer);
+    save.resolve({ revision: "text-only" });
+    await flush();
+    expect(ipcSend).not.toHaveBeenCalled();
+    read.resolve(null);
+    await reading;
+    await pending;
+    expect(ipcInvoke).toHaveBeenLastCalledWith(
+      "post:draft",
+      expect.objectContaining({
+        action: "save",
+        revision: "text-only",
+        content: expect.objectContaining({
+          text: "本文",
+          attachments: [expect.objectContaining({ fileDataBase64: "aW1hZ2U=" })],
+        }),
+      }),
+    );
+    expect(ipcSend).toHaveBeenCalledExactlyOnceWith("post:quit-result", { requestId: 52, status: "saved" });
+  });
+});
 
 describe("composer operation isolation", () => {
   it("hands publication to the main process and closes after a confirmed Bluesky result", async () => {
@@ -444,6 +580,168 @@ describe("composer operation isolation", () => {
     await pending;
     expect(publicationCalls("mastodon")).toHaveLength(0);
     expect(ipcSend).not.toHaveBeenCalledWith("post:close");
+  });
+});
+
+describe("Misskey specified replies", () => {
+  it("limits the reply to the author shown in the composer", async () => {
+    configureProvider("misskey");
+    const composer = await mount({
+      mode: "reply",
+      replyToId: "parent",
+      post: {
+        id: "parent",
+        visibility: "specified",
+        userId: "author",
+        user: { id: "author", username: "alice", host: "remote.example" },
+        visibleUserIds: ["other"],
+      },
+    });
+    composer.body().props["onUpdate:modelValue"]("返信");
+    await nextTick();
+    expect(composer.all().some((node) => node.text?.includes("@alice@remote.example"))).toBe(true);
+    await composer.send();
+    expect(publicationCalls("misskey")[0]?.request).toMatchObject({
+      replyId: "parent",
+      visibility: "specified",
+      visibleUserIds: ["author"],
+    });
+  });
+
+  it("does not send an unaddressed reply if the author cannot be verified", async () => {
+    configureProvider("misskey");
+    const composer = await mount({
+      mode: "reply",
+      replyToId: "parent",
+      post: { id: "parent", visibility: "specified" },
+    });
+    composer.body().props["onUpdate:modelValue"]("返信");
+    await nextTick();
+    await composer.send();
+    expect(publicationCalls()).toEqual([]);
+  });
+});
+
+describe("Mastodon reply visibility", () => {
+  /** Start a reply with the same target fields as the timeline action. */
+  const reply = (visibility: string) => ({
+    mode: "reply" as const,
+    replyToId: "parent",
+    post: { id: "parent", visibility, account: { acct: "alice@remote.example" } } as MastodonToot,
+  });
+
+  it.each(["private", "direct"])("sends an explicit %s audience by default", async (visibility) => {
+    const composer = await mount(reply(visibility));
+    composer.body().props["onUpdate:modelValue"]("@alice@remote.example 本文");
+    await nextTick();
+    await composer.send();
+    expect(publicationCalls("mastodon")[0].request).toMatchObject({ inReplyToId: "parent", visibility });
+    expect(apiCalls("mastodon:getAccount")).toHaveLength(0);
+  });
+
+  it.each([
+    ["public", "unlisted"],
+    ["unlisted", "unlisted"],
+    ["private", "private"],
+  ])("limits an unlisted reply with the account default %s", async (privacy, visibility) => {
+    const original = ipcInvoke.getMockImplementation()!;
+    ipcInvoke.mockImplementation((event, payload) =>
+      event === "api" && payload.method === "mastodon:getAccount"
+        ? { ok: true, data: { source: { privacy } } }
+        : original(event, payload),
+    );
+    const composer = await mount(reply("unlisted"));
+    composer.body().props["onUpdate:modelValue"]("本文");
+    await nextTick();
+    await composer.send();
+    expect(publicationCalls("mastodon")[0].request.visibility).toBe(visibility);
+  });
+
+  it("requires an explicit audience if the server default cannot be determined", async () => {
+    const original = ipcInvoke.getMockImplementation()!;
+    ipcInvoke.mockImplementation((event, payload) =>
+      event === "api" && payload.method === "mastodon:getAccount" ? failure : original(event, payload),
+    );
+    const composer = await mount(reply("unlisted"));
+    composer.body().props["onUpdate:modelValue"]("本文");
+    await nextTick();
+    await composer.send();
+    expect(publicationCalls()).toHaveLength(0);
+    composer.field("visibility").props["onUpdate:modelValue"]("private");
+    await nextTick();
+    await composer.send();
+    expect(publicationCalls("mastodon")[0].request.visibility).toBe("private");
+  });
+
+  it("requires confirmation before widening a private reply and does not upload or publish on cancel", async () => {
+    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+    vi.stubGlobal("window", { confirm });
+    const composer = await mount(reply("private"));
+    await attach(composer);
+    composer.body().props["onUpdate:modelValue"]("本文");
+    composer.field("visibility").props["onUpdate:modelValue"]("public");
+    await nextTick();
+    await composer.send();
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("@alice@remote.example"));
+    expect(apiCalls("mastodon:uploadMedia")).toHaveLength(0);
+    expect(publicationCalls()).toHaveLength(0);
+    expect(ipcSend).not.toHaveBeenCalledWith("post:close");
+    await composer.send();
+    expect(publicationCalls("mastodon")[0].request.visibility).toBe("public");
+  });
+
+  it("preserves a public reply's server default and resets a previous restricted target", async () => {
+    const composer = await mount(reply("direct"));
+    composer.payload.value = { ...composer.payload.value, ...reply("public") };
+    await flush();
+    composer.body().props["onUpdate:modelValue"]("本文");
+    await nextTick();
+    await composer.send();
+    expect(publicationCalls("mastodon")[0].request).not.toHaveProperty("visibility");
+  });
+
+  it.each([
+    ["", "private"],
+    ["direct", "direct"],
+  ])("restores a restricted draft with visibility '%s'", async (saved, expected) => {
+    const original = ipcInvoke.getMockImplementation()!;
+    ipcInvoke.mockImplementation((event, payload) =>
+      event === "post:draft" && payload.action === "load"
+        ? {
+            status: "editing",
+            revision: "old",
+            platform: "mastodon",
+            content: {
+              text: "復元された本文",
+              cw: "",
+              attachments: [],
+              misskey: { poll: null },
+              blueskyLanguages: "",
+              mastodon: { visibility: saved, sensitive: false, language: "" },
+            },
+          }
+        : original(event, payload),
+    );
+    const composer = await mount(reply("private"));
+    await composer.send();
+    expect(publicationCalls("mastodon")[0].request).toMatchObject({ visibility: expected, status: "復元された本文" });
+  });
+
+  it("ignores a late preference from a different reply", async () => {
+    const pending = deferred();
+    const original = ipcInvoke.getMockImplementation()!;
+    ipcInvoke.mockImplementation((event, payload) =>
+      event === "api" && payload.method === "mastodon:getAccount" ? pending.promise : original(event, payload),
+    );
+    const composer = await mount(reply("unlisted"));
+    composer.payload.value = { ...composer.payload.value, ...reply("direct") };
+    await flush();
+    pending.resolve({ ok: true, data: { source: { privacy: "public" } } });
+    await flush();
+    composer.body().props["onUpdate:modelValue"]("@alice@remote.example 本文");
+    await nextTick();
+    await composer.send();
+    expect(publicationCalls("mastodon")[0].request.visibility).toBe("direct");
   });
 });
 

@@ -6,6 +6,7 @@ import { DEBUG } from "./env";
 
 type SetupAutoUpdaterOptions = {
   notifyState: (state: AutoUpdateState) => void;
+  confirmInstall: () => Promise<boolean>;
 };
 
 /**
@@ -29,6 +30,7 @@ const createInitialAutoUpdateState = (): AutoUpdateState => ({
 
 let autoUpdateState = createInitialAutoUpdateState();
 let notifyState: SetupAutoUpdaterOptions["notifyState"] = () => {};
+let confirmInstall: SetupAutoUpdaterOptions["confirmInstall"] | undefined;
 let isAutoUpdaterSetup = false;
 let activeCheckPromise: Promise<AutoUpdateState> | null = null;
 let restartPromptPromise: Promise<void> | null = null;
@@ -162,9 +164,9 @@ const promptToInstallDownloadedUpdate = async (): Promise<void> => {
       message: "アップデートをダウンロードしました",
       detail: "再起動すると新しいバージョンを適用できます。",
     })
-    .then((result) => {
+    .then(async (result) => {
       if (result.response === 0) {
-        installDownloadedUpdate();
+        await installDownloadedUpdate();
       }
     })
     .catch((error) => {
@@ -260,8 +262,9 @@ const registerAutoUpdaterEvents = (): void => {
 /**
  * Initialize the shared updater service exactly once.
  */
-export const setupAutoUpdater = ({ notifyState: nextNotifyState }: SetupAutoUpdaterOptions): AppUpdater => {
-  notifyState = nextNotifyState;
+export const setupAutoUpdater = (options: SetupAutoUpdaterOptions): AppUpdater => {
+  notifyState = options.notifyState;
+  confirmInstall = options.confirmInstall;
 
   if (isAutoUpdaterSetup) {
     emitAutoUpdateState();
@@ -326,8 +329,9 @@ export const checkForAppUpdates = async (): Promise<AutoUpdateState> => {
 /**
  * Restart the application and install the already-downloaded update.
  */
-export const installDownloadedUpdate = (): AutoUpdateState => {
-  if (autoUpdateState.status === "installing") {
+export const installDownloadedUpdate = async (): Promise<AutoUpdateState> => {
+  // The updater can close windows before Electron emits before-quit.
+  if (autoUpdateState.status !== "downloaded" || !(await confirmInstall?.())) {
     return autoUpdateState;
   }
 

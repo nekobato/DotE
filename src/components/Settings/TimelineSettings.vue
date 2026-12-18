@@ -4,7 +4,6 @@ import { useTimelineStore } from "@/store/timeline";
 import TimelineForm from "./TimelineForm.vue";
 import type { ChannelName, InstanceType, Timeline } from "@shared/types/store";
 import { Icon } from "@iconify/vue";
-import { defaultChannelNameFromType } from "@/utils/dote";
 import { resolvePlatformIconUrl } from "@/utils/platformIcon";
 import { computed, ref } from "vue";
 import { useUsersStore } from "@/store/users";
@@ -22,6 +21,19 @@ const timelineStore = useTimelineStore();
 const usersStore = useUsersStore();
 const instanceStore = useInstanceStore();
 const deleteConfirmingTimelineId = ref<string | null>(null);
+const saving = ref(false);
+const saveError = ref<{ id?: string; message: string }>();
+const accountId = ref(timelineStore.currentUser?.id ?? (store.users.length === 1 ? store.users[0].id : ""));
+const accounts = computed(() =>
+  store.users.map((user) => {
+    const instance = instanceStore.findInstanceByUserId(user.id);
+    return {
+      id: user.id,
+      label: instance ? user.name + "@" + instance.url.replace(/^https?:\/\//, "") : user.name,
+      disabled: !instance,
+    };
+  }),
+);
 
 const timelineItems = computed(() => {
   return store.timelines.map((timeline) => {
@@ -39,8 +51,14 @@ const timelineItems = computed(() => {
   });
 });
 
+/** Report an edit failure in the settings window where the action was taken. */
 const onUpdateTimeline = async (timeline: Timeline) => {
-  await timelineStore.updateTimeline(timeline);
+  saveError.value = undefined;
+  try {
+    await timelineStore.updateTimeline(timeline);
+  } catch {
+    saveError.value = { id: timeline.id, message: "変更を保存できませんでした。もう一度設定してください" };
+  }
 };
 
 const canDeleteTimeline = computed(() => store.timelines.length > 1);
@@ -56,31 +74,58 @@ const cancelDeleteTimeline = () => {
   deleteConfirmingTimelineId.value = null;
 };
 
-const addTimeline = async () => {
-  await timelineStore.createTimeline({
-    userId: timelineStore.timelines[0].userId,
-    channel: defaultChannelNameFromType(timelineStore.currentInstance?.type),
-    options: {},
-    updateInterval: 60 * 1000, // 60 sec
-    available: false,
-  });
+/** Prevent a second click from duplicating a pending change. */
+const saveChange = async (action: () => Promise<unknown>, message: string, id?: string) => {
+  if (saving.value) return;
+  saving.value = true;
+  saveError.value = undefined;
+  try {
+    await action();
+  } catch {
+    saveError.value = { id, message };
+  } finally {
+    saving.value = false;
+  }
 };
 
-const onDeleteTimeline = async (timeline: Timeline) => {
-  await timelineStore.deleteTimeline(timeline.id);
-  deleteConfirmingTimelineId.value = null;
-};
+/** Let the user choose an owner even if the current selection is missing. */
+const addTimeline = () =>
+  saveChange(
+    () => timelineStore.createHomeTimeline(accountId.value),
+    "タイムラインを追加できませんでした。アカウントを確認して、もう一度追加してください",
+  );
+
+/** Repair a missing or ambiguous selection without deleting any settings. */
+const selectTimeline = (index: number) =>
+  saveChange(
+    () => timelineStore.changeActiveTimeline(index),
+    "選択を保存できませんでした。もう一度選択してください",
+    store.timelines[index]?.id,
+  );
+
+/** Keep the confirmation open when deletion fails. */
+const onDeleteTimeline = (timeline: Timeline) =>
+  saveChange(
+    async () => {
+      await timelineStore.deleteTimeline(timeline.id);
+      deleteConfirmingTimelineId.value = null;
+    },
+    "タイムラインを削除できませんでした。もう一度お試しください",
+    timeline.id,
+  );
 </script>
 
 <template>
   <div class="account-settings dote-post-list" v-if="store.$state.users.length">
     <ElDivider class="divider" />
     <h2 class="dote-field-group-title">タイムライン</h2>
+    <p v-if="!timelineItems.length" class="guidance">アカウントを選んでホームを追加してください</p>
+    <p v-else-if="!timelineStore.current" class="guidance">表示するタイムラインを1つ選んでください</p>
     <div class="timeline-list">
-      <div v-for="timelineItem in timelineItems" :key="timelineItem.timeline.id">
+      <div v-for="(timelineItem, index) in timelineItems" :key="timelineItem.timeline.id">
         <div class="timeline-item">
           <div class="timeline-summary">
-            <div class="timeline-images" :class="{ current: timelineItem.timeline.available }">
+            <div class="timeline-images" :class="{ current: timelineStore.current?.id === timelineItem.timeline.id }">
               <img class="image app" v-if="timelineItem.images.app" :src="timelineItem.images.app" alt="app" />
               <img
                 class="image instance"
@@ -128,12 +173,37 @@ const onDeleteTimeline = async (timeline: Timeline) => {
             確認：このタイムラインを削除しますか？
           </div>
           <TimelineForm :timeline="timelineItem.timeline" @updateTimeline="onUpdateTimeline" />
+          <button
+            v-if="!timelineStore.isTimelineAvailable && timelineStore.current?.id !== timelineItem.timeline.id"
+            type="button"
+            class="nn-button size-small select-timeline"
+            :disabled="saving"
+            @click="selectTimeline(index)"
+          >
+            このタイムラインを表示
+          </button>
+          <p v-if="saveError?.id === timelineItem.timeline.id" class="guidance" role="alert">{{ saveError.message }}</p>
         </div>
       </div>
     </div>
-    <button class="nn-button size-small add-button" type="button" aria-label="タイムラインを追加" @click="addTimeline">
-      <Icon icon="mingcute:add-fill" class="nn-icon" />
-    </button>
+    <div class="add-row">
+      <select v-model="accountId" class="nn-select" aria-label="追加先のアカウント" :disabled="saving">
+        <option disabled value="">アカウントを選択</option>
+        <option v-for="account in accounts" :key="account.id" :value="account.id" :disabled="account.disabled">
+          {{ account.label }}
+        </option>
+      </select>
+      <button
+        class="nn-button size-small add-button"
+        type="button"
+        aria-label="タイムラインを追加"
+        :disabled="saving || !accounts.some((account) => account.id === accountId && !account.disabled)"
+        @click="addTimeline"
+      >
+        ホームを追加
+      </button>
+    </div>
+    <p v-if="saveError && !saveError.id" class="guidance" role="alert">{{ saveError.message }}</p>
   </div>
 </template>
 
@@ -227,8 +297,31 @@ const onDeleteTimeline = async (timeline: Timeline) => {
     }
   }
 }
-.add-button {
-  display: block;
-  margin: 16px 16px 0 auto;
+.guidance,
+.select-timeline {
+  margin: 0 16px 12px;
+}
+.guidance,
+.add-row select {
+  font-size: var(--font-size-14);
+}
+.guidance[role="alert"] {
+  padding: 8px 12px;
+  border-left: 4px solid currentColor;
+}
+.add-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 16px;
+
+  select {
+    flex: 1;
+    min-width: 0;
+  }
+  .add-button {
+    flex: none;
+    padding: 0 12px;
+  }
 }
 </style>
