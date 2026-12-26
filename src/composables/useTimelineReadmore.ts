@@ -8,6 +8,7 @@ import { useBlueskyStore } from "@/store/bluesky";
 import { useMastodonStore } from "@/store/mastodon";
 import { ChannelName } from "@shared/types/store";
 import type { ApiInvokeResult } from "@shared/types/ipc";
+import { isNotificationChannel, resolveNotificationId } from "@/utils/notifications";
 import { isBlueskyDiscoveryChannel } from "@/utils/bluesky";
 
 export function useTimelineReadmore() {
@@ -18,6 +19,7 @@ export function useTimelineReadmore() {
 
   const loading = ref(false);
   let generation = 0;
+  const endOfNotifications = ref<string>();
   watch(
     () => [
       timelineStore.current?.id,
@@ -30,6 +32,7 @@ export function useTimelineReadmore() {
     ],
     () => {
       generation += 1;
+      endOfNotifications.value = undefined;
       loading.value = false;
     },
     { flush: "sync" },
@@ -37,7 +40,7 @@ export function useTimelineReadmore() {
 
   const postsOrNotifications = computed(() => {
     if (!timelineStore.current) return [];
-    if (timelineStore.current.notifications.length > 0) {
+    if (isNotificationChannel(timelineStore.current.channel)) {
       return timelineStore.current.notifications;
     }
     return timelineStore.current?.posts;
@@ -49,6 +52,11 @@ export function useTimelineReadmore() {
     }
     if (timelineStore.currentInstance?.type === "bluesky") {
       return Boolean(timelineStore.current?.bluesky?.cursor);
+    }
+    if (timelineStore.current && isNotificationChannel(timelineStore.current.channel)) {
+      const items = timelineStore.current.notifications;
+      const last = items[items.length - 1];
+      return !!last && resolveNotificationId(last) !== endOfNotifications.value;
     }
     return (
       (timelineStore.current?.posts && timelineStore.current?.posts.length > 0) ||
@@ -96,8 +104,11 @@ export function useTimelineReadmore() {
     );
 
     if (additionalNotes) {
-      if (timelineStore.current?.channel === "misskey:notifications") {
+      if (isNotificationChannel(channel)) {
         timelineStore.addMoreNotifications(additionalNotes);
+        const lastId = resolveReadableItemId(lastItem);
+        if (lastId === resolveReadableItemId(postsOrNotifications.value[postsOrNotifications.value.length - 1]))
+          endOfNotifications.value = lastId;
       } else {
         timelineStore.addMorePosts(additionalNotes);
       }
@@ -113,6 +124,7 @@ export function useTimelineReadmore() {
     if (!request.isCurrent()) return;
     const requestGeneration = ++generation;
     const beforeCount = postsOrNotifications.value.length;
+    const preserveOlderPage = timelineStore.currentInstance?.type === "bluesky" && timelineStore.isReadmoreLocked;
     const channel = timelineStore.current.channel;
     const usesReadmoreLock = channel !== "mastodon:bookmarks" && !isBlueskyDiscoveryChannel(channel);
     if (usesReadmoreLock) timelineStore.startReadmore();
@@ -136,7 +148,7 @@ export function useTimelineReadmore() {
     } finally {
       if (requestGeneration === generation) {
         const afterCount = postsOrNotifications.value.length;
-        if (usesReadmoreLock && request.isCurrent() && afterCount <= beforeCount) {
+        if (usesReadmoreLock && !preserveOlderPage && request.isCurrent() && afterCount <= beforeCount) {
           timelineStore.applyPendingNewPosts();
         }
         loading.value = false;

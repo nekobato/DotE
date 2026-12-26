@@ -87,12 +87,21 @@ export type InstanceBluesky = InsranceBase & {
 export type Instance = InstanceMisskey | InstanceMastodon | InstanceBluesky;
 export type InstanceStore = InstanceMisskeyStore | InstanceMastodonStore | InstanceBluesky;
 
+/** The id and username belong to this Misskey server. Only the display name is optional. */
+export type MisskeyIdentity = {
+  id: string;
+  username: string;
+  name: string | null;
+};
+
 export type User = {
   id: string; // uuid
   instanceId: string; // uuid
   name: string;
   token: string;
   avatarUrl: string;
+  /** Absent on other services and on legacy accounts until verified by /api/i. */
+  misskey?: MisskeyIdentity;
   blueskySession?: {
     did: string;
     handle: string;
@@ -104,6 +113,9 @@ export type User = {
     active: boolean;
   };
 };
+
+/** New accounts need credentials. Profile updates identify an existing local record. */
+export type UserWrite = Omit<User, "id"> | (Pick<User, "id"> & Partial<User>);
 
 export type LineStyle = "all" | "line-1" | "line-2" | "line-3";
 

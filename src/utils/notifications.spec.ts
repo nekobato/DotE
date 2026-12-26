@@ -37,6 +37,28 @@ describe("notification read state", () => {
     ).toBe(1);
   });
 
+  it("keeps a Bluesky notification read when either the server or the local marker has advanced", () => {
+    const remoteRead = notification({ isRead: true });
+    const localRead = notification({ uri: "at://local", indexedAt: "2026-09-18T01:00:00.000Z" });
+    const unread = notification({ uri: "at://new" });
+    const marker = { markerId: resolveNotificationId(localRead), markerAt: localRead.indexedAt };
+    expect(isUnreadNotification({ notification: remoteRead, ...marker })).toBe(false);
+    expect(isUnreadNotification({ notification: localRead, ...marker })).toBe(false);
+    expect(isUnreadNotification({ notification: unread, ...marker })).toBe(true);
+    expect(countUnreadNotifications({ notifications: [unread, remoteRead, localRead], ...marker })).toBe(1);
+  });
+
+  it("excludes server reads above a legacy Bluesky ID-only marker", () => {
+    const marker = notification({ uri: "at://marker" });
+    const notifications = [
+      notification(),
+      notification({ uri: "at://remote", isRead: true }),
+      marker,
+      notification({ uri: "at://older" }),
+    ];
+    expect(countUnreadNotifications({ notifications, markerId: resolveNotificationId(marker) })).toBe(1);
+  });
+
   it("counts only notifications strictly newer than the saved timestamp", () => {
     expect(
       countUnreadNotifications({

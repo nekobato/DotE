@@ -1,4 +1,14 @@
-import electron, { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, powerMonitor, protocol } from "electron";
+import electron, {
+  app,
+  BrowserWindow,
+  dialog,
+  globalShortcut,
+  ipcMain,
+  Menu,
+  type MessageBoxOptions,
+  powerMonitor,
+  protocol,
+} from "electron";
 import path from "node:path";
 import { openExternalWebUrl } from "./externalWebUrl";
 import { createMainWindow } from "./windows/mainWindow";
@@ -20,6 +30,7 @@ import { APP_PROTOCOL_PREFIX, APP_PROTOCOL_SCHEME } from "./oauth/constants";
 import { getFonts } from "font-list";
 import { isTrustedIpcSender, trustedIpcHandler } from "./windows/windowSecurity";
 import { createPostDraftService } from "./postDrafts";
+import { createPostQuitGuard } from "./postQuit";
 import { createMisskeyNoteSubscriptions } from "./misskeyNoteSubscriptions";
 
 const isElectronRuntime = Boolean(process.versions?.electron);
@@ -109,13 +120,40 @@ const registerCustomProtocolClient = () => {
 let mainWindow: BrowserWindow | null = null;
 let mediaViewerWindow: BrowserWindow | null = null;
 let postWindow: BrowserWindow | null = null;
+let postPageOpen = false;
 let allowQuit = false;
-let postQuitTimer: NodeJS.Timeout | undefined;
 
-const finishPostQuit = () => {
-  if (!postQuitTimer) return;
-  clearTimeout(postQuitTimer);
-  postQuitTimer = undefined;
+/** An update may close individual windows before the application's before-quit event. */
+const isQuitting = () => allowQuit || getAutoUpdateState().status === "installing";
+
+const postQuit = createPostQuitGuard({
+  requestSave(requestId) {
+    if (!postWindow || postWindow.isDestroyed() || postWindow.webContents.isDestroyed())
+      throw new Error("投稿画面に接続できません");
+    postWindow.webContents.send("post:prepare-quit", { requestId });
+  },
+  async onFailure(reason) {
+    const composer = postWindow && !postWindow.isDestroyed() ? postWindow : undefined;
+    composer?.show();
+    composer?.focus();
+    const options: MessageBoxOptions = {
+      type: "warning",
+      title: "下書きの保存",
+      message: reason === "timeout" ? "下書きの保存を確認できませんでした" : "下書きを保存できませんでした",
+      detail: "このまま終了すると、最後に保存した後の変更は失われる可能性があります。",
+      buttons: [composer ? "編集に戻る" : "終了を取り消す", "保存を再試行", "未保存の変更を破棄して終了"],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    };
+    const { response } = await (composer ? dialog.showMessageBox(composer, options) : dialog.showMessageBox(options));
+    return response === 1 ? "retry" : response === 2 ? "discard" : "cancel";
+  },
+});
+
+/** Keep both windows available when saving fails or the user returns to editing. */
+const requestQuit = async () => {
+  if (!(await postQuit.confirm())) return;
   allowQuit = true;
   electronApp.quit();
 };
@@ -225,7 +263,7 @@ const start = async () => {
   mainWindow.webContents.on("did-start-loading", resumeShortcuts);
   mainWindow.webContents.on("render-process-gone", resumeShortcuts);
   mediaViewerWindow = createMediaViewerWindow();
-  postWindow = createPostWindow();
+  postWindow = createPostWindow(isQuitting);
   const noteSubscriptions = createMisskeyNoteSubscriptions(mainWindow.webContents, postWindow);
   const postDraft = createPostDraftService({
     directory: path.join(electronApp.getPath("userData"), "post-drafts-v1"),
@@ -286,25 +324,27 @@ const start = async () => {
         mainWindow?.webContents.send(event, data);
         break;
       case "post:create":
+      case "post:reaction":
+      case "post:repost":
+        if (isQuitting()) return;
+        postQuit.invalidate();
+        postPageOpen = true;
         postWindow?.webContents.send(event, data);
         postWindow?.center();
         postWindow?.show();
         break;
       case "post:close":
+        postQuit.invalidate();
+        postPageOpen = false;
         postWindow?.webContents.send(event, data);
         postWindow?.hide();
         break;
       case "post:hide":
+        // An in-flight post can still own a draft while the window is hidden.
         postWindow?.hide();
         break;
-      case "post:quit-ready":
-        finishPostQuit();
-        break;
-      case "post:reaction":
-      case "post:repost":
-        postWindow?.webContents.send(event, data);
-        postWindow?.center();
-        postWindow?.show();
+      case "post:quit-result":
+        postQuit.receive(data);
         break;
       case "quit":
         electronApp?.quit();
@@ -321,7 +361,8 @@ const start = async () => {
       if (isTrustedIpcSender(event)) noteSubscriptions(event.sender, name, payload);
       return;
     }
-    if ((name === "post:hide" || name === "post:quit-ready") && event.sender !== postWindow?.webContents) return;
+    if (["post:hide", "post:close", "post:quit-result"].includes(name) && event.sender !== postWindow?.webContents)
+      return;
     return onRendererEvent(event, name, payload);
   });
 
@@ -354,6 +395,8 @@ const start = async () => {
         return postDraft(data);
       case "db:get-users":
         return db.getUserAll();
+      case "db:register-misskey":
+        return db.registerMisskey(data);
       case "db:upsert-user":
         return db.upsertUser(data);
       case "db:delete-user":
@@ -362,6 +405,8 @@ const start = async () => {
         return db.getTimelineAll();
       case "db:set-timeline":
         return db.setTimeline(data);
+      case "db:select-timeline":
+        return db.selectTimeline(data.id);
       case "db:delete-timeline":
         return db.deleteTimeline(data.id);
       case "db:get-instance-all":
@@ -405,8 +450,14 @@ const start = async () => {
     db.setSetting("windowSize", { width, height });
   });
 
+  mainWindow.on("close", (event) => {
+    if (postPageOpen && !isQuitting()) {
+      event.preventDefault();
+      void requestQuit();
+    }
+  });
   mainWindow.on("closed", () => {
-    electronApp?.quit();
+    if (!isQuitting()) electronApp.quit();
   });
 
   powerMonitor.on("resume", () => {
@@ -418,14 +469,12 @@ const start = async () => {
 
 if (isElectronRuntime && electronApp) {
   electronApp.on("before-quit", (event) => {
-    if (!allowQuit && postWindow?.isVisible() && !postWindow.webContents.isDestroyed()) {
+    if (postPageOpen && !isQuitting()) {
       event.preventDefault();
-      if (!postQuitTimer) {
-        postQuitTimer = setTimeout(finishPostQuit, 2_000);
-        postWindow.webContents.send("post:prepare-quit");
-      }
+      void requestQuit();
       return;
     }
+    allowQuit = true;
     globalShortcut.setSuspended(false);
     globalShortcut.unregisterAll();
     postWindow?.removeAllListeners();
@@ -469,6 +518,7 @@ if (isElectronRuntime && electronApp) {
     registerCustomProtocolClient();
     await start();
     setupAutoUpdater({
+      confirmInstall: async () => !postPageOpen || postQuit.confirm(),
       notifyState: (state) => {
         mainWindow?.webContents.send("app:update-state", state);
       },

@@ -5,7 +5,7 @@ import { DotEPost, methodOfChannel, useStore, type TimelineStore } from ".";
 import { useTimelineStore } from "./timeline";
 import { ipcInvoke } from "@/utils/ipc";
 import { MisskeyNote } from "@shared/types/misskey";
-import type { ApiInvokeResult } from "@shared/types/ipc";
+import type { ApiInvokeResult, MisskeyReaction } from "@shared/types/ipc";
 import { updatePostAcrossTimelines } from "@/utils/updatePostAcrossTimelines";
 import { removePostAcrossTimelines } from "@/utils/removePostAcrossTimelines";
 import { resolveMisskeyNote } from "@/utils/misskey";
@@ -16,11 +16,6 @@ type FetchNoteParams = {
   instanceUrl: string;
   token: string;
   userId: string;
-};
-
-type ReactionMutationOptions = {
-  reportError?: boolean;
-  userId?: string;
 };
 
 export const useMisskeyStore = defineStore("misskey", () => {
@@ -107,14 +102,6 @@ export const useMisskeyStore = defineStore("misskey", () => {
     return found;
   };
 
-  /**
-   * Resolve the note that Misskey reaction APIs should mutate.
-   */
-  const findReactionTargetNote = (postId: string, userId: string): MisskeyNote | undefined => {
-    const sourceNote = findNoteById(postId, { userId });
-    return sourceNote ? resolveMisskeyNote(sourceNote) : undefined;
-  };
-
   const incrementReaction = (note: MisskeyNote, reaction: string, value = 1) => {
     const current = note.reactions[reaction] ?? 0;
     note.reactions[reaction] = current + value;
@@ -159,6 +146,7 @@ export const useMisskeyStore = defineStore("misskey", () => {
     const result = await fetchNoteResult({ postId, instanceUrl, token });
     const res = unwrapApiResult(result, `${postId}の取得失敗`);
     if (!res) return;
+    uncertainReactions.delete(reactionKey(userId, res.id));
     updatePostAcrossTimelines(store.timelines, res, userId);
   };
 
@@ -247,155 +235,112 @@ export const useMisskeyStore = defineStore("misskey", () => {
     }
   };
 
-  /**
-   * Refresh a note after a failed reaction API call and verify the final state.
-   */
-  const verifyReactionState = async ({
-    postId,
-    instanceUrl,
-    token,
-    userId,
-    isExpected,
-  }: FetchNoteParams & { isExpected: (note: MisskeyNote) => boolean }) => {
-    const result = await fetchNoteResult({ postId, instanceUrl, token });
-    if (!result.ok) {
-      console.warn(`${postId}のリアクション状態確認に失敗しました`, result.error);
-      return false;
-    }
+  // Remember uncertain results without retaining credentials or retrying a mutation.
+  const uncertainReactions = reactive(new Map<string, { userId: string; instanceUrl: string; postId: string }>());
+  /** Keep reaction status scoped to the selected account and server. */
+  const reactionKey = (userId: string, postId: string) => JSON.stringify([userId, postId]);
+  /** Show a pending confirmation on every copy of this note for this account. */
+  const isReactionUnconfirmed = (userId: string, postId: string) => uncertainReactions.has(reactionKey(userId, postId));
 
+  /** Verify ambiguous results using the same account, never the newly selected one. */
+  const confirmReaction = async (target: FetchNoteParams) => {
+    const { userId, instanceUrl, postId } = target;
+    const key = reactionKey(userId, postId);
+    const pending = uncertainReactions.get(key);
+    const result = await fetchNoteResult(target).catch(() => undefined);
+    if (uncertainReactions.get(key) !== pending) return;
+    if (!result?.ok || result.data?.id !== postId) {
+      uncertainReactions.set(key, { userId, instanceUrl, postId });
+      return;
+    }
+    uncertainReactions.delete(key);
     updatePostAcrossTimelines(store.timelines, result.data, userId);
-    return isExpected(result.data);
+    return result.data;
   };
 
-  /**
-   * Create my reaction and suppress stale API errors when the server state already matches.
-   */
-  const createMyReaction = async (
-    postId: string,
-    reaction: string,
-    options: ReactionMutationOptions = {},
-  ): Promise<boolean> => {
-    const timeline = getTimelineStore();
-
-    if (timeline.currentUser && timeline.currentInstance?.url) {
-      const userId = options.userId ?? timeline.currentUser.id;
-      const targetNote = findReactionTargetNote(postId, userId);
-      if (!targetNote) return false;
-
-      const previousReaction = targetNote.myReaction;
-
-      if (previousReaction === reaction) {
-        return true;
+  /** Recheck only this active account's uncertain reactions after reconnecting. */
+  const refreshUnconfirmedReactions = async () => {
+    const { currentUser, currentInstance } = getTimelineStore();
+    if (!currentUser || !currentInstance) return;
+    for (const target of [...uncertainReactions.values()]) {
+      if (target.userId === currentUser.id && target.instanceUrl === currentInstance.url) {
+        await confirmReaction({ ...target, token: currentUser.token });
       }
-
-      if (previousReaction && previousReaction !== reaction) {
-        updateNotesById(
-          targetNote.id,
-          (note) => {
-            decrementReaction(note, previousReaction);
-            note.myReaction = undefined;
-          },
-          { userId },
-        );
-      }
-
-      updateNotesById(
-        targetNote.id,
-        (note) => {
-          note.myReaction = reaction;
-          incrementReaction(note, reaction);
-        },
-        { userId },
-      );
-
-      const result = await ipcInvoke("api", {
-        method: "misskey:createReaction",
-        instanceUrl: timeline.currentInstance.url,
-        token: timeline.currentUser.token,
-        noteId: targetNote.id,
-        reaction: reaction,
-      });
-
-      if (result.ok) {
-        return true;
-      }
-
-      const isAlreadyApplied = await verifyReactionState({
-        postId: targetNote.id,
-        instanceUrl: timeline.currentInstance.url,
-        token: timeline.currentUser.token,
-        userId,
-        isExpected: (note) => note.myReaction === reaction,
-      });
-
-      if (isAlreadyApplied) {
-        return true;
-      }
-
-      if (options.reportError !== false) {
-        reportApiError(result, `${targetNote.id}へのリアクション失敗`);
-      }
-
-      return false;
-    } else {
-      throw new Error("user not found");
     }
   };
 
-  /**
-   * Delete my reaction and suppress stale API errors when the server state already matches.
-   */
-  const deleteMyReaction = async (postId: string, options: ReactionMutationOptions = {}): Promise<boolean> => {
-    const timeline = getTimelineStore();
-
-    if (timeline.currentUser && timeline.currentInstance?.url) {
-      const userId = options.userId ?? timeline.currentUser.id;
-      const targetNote = findReactionTargetNote(postId, userId);
-      if (!targetNote) return false;
-      if (!targetNote.myReaction) return true;
-
-      const myReaction = targetNote.myReaction;
-
-      updateNotesById(
-        targetNote.id,
-        (note) => {
-          decrementReaction(note, myReaction);
-          note.myReaction = undefined;
-        },
-        { userId },
-      );
-
-      const result = await ipcInvoke("api", {
-        method: "misskey:deleteReaction",
-        instanceUrl: timeline.currentInstance.url,
-        token: timeline.currentUser.token,
-        noteId: targetNote.id,
+  /** Display a change only after the server accepts it or a note lookup confirms it. */
+  const setMyReaction = async (target: FetchNoteParams, reaction?: string): Promise<boolean> => {
+    const { postId, userId, token, instanceUrl } = target;
+    const result = await ipcInvoke("api", {
+      method: reaction ? "misskey:createReaction" : "misskey:deleteReaction",
+      instanceUrl,
+      token,
+      noteId: postId,
+      ...(reaction ? { reaction } : {}),
+    }).catch(() => undefined);
+    if (!result?.ok) {
+      const confirmed = await confirmReaction(target);
+      if (!confirmed) {
+        store.errors.push({ message: "リアクションの送信結果を確認できません。再接続後に投稿を確認してください" });
+        return false;
+      }
+      if (reaction ? confirmed.myReaction === reaction : !confirmed.myReaction) return true;
+      store.errors.push({
+        message: reaction ? "リアクションの追加に失敗しました" : "リアクションの削除に失敗しました",
       });
-
-      if (result.ok) {
-        return true;
-      }
-
-      const isAlreadyDeleted = await verifyReactionState({
-        postId: targetNote.id,
-        instanceUrl: timeline.currentInstance.url,
-        token: timeline.currentUser.token,
-        userId,
-        isExpected: (note) => !note.myReaction,
-      });
-
-      if (isAlreadyDeleted) {
-        return true;
-      }
-
-      if (options.reportError !== false) {
-        reportApiError(result, `${targetNote.id}のリアクション削除失敗`);
-      }
-
       return false;
-    } else {
-      throw new Error("user not found");
     }
+
+    updateNotesById(
+      postId,
+      (note) => {
+        if (note.myReaction) decrementReaction(note, note.myReaction);
+        note.myReaction = reaction;
+        if (reaction) incrementReaction(note, reaction);
+      },
+      { userId },
+    );
+    return true;
+  };
+
+  /** Check the picker owner before starting and pin the destination through both steps of a replacement. */
+  const toggleMyReaction = async ({ userId, instanceUrl, postId, reaction }: MisskeyReaction): Promise<boolean> => {
+    const timeline = getTimelineStore();
+    const user = timeline.currentUser;
+    const instance = timeline.currentInstance;
+    if (!user?.token || user.id !== userId || instance?.type !== "misskey" || instance.url !== instanceUrl) {
+      store.errors.push({ message: "アカウントが切り替わったため、リアクションを中止しました" });
+      return false;
+    }
+    const post = timeline.current?.posts.find((item) => item.id === postId);
+    if (!post || !isMisskeyNotePost(post)) {
+      store.errors.push({ message: "リアクション先のノートが見つかりません。タイムラインで開き直してください" });
+      return false;
+    }
+    if (!reaction) return false;
+    const note = resolveMisskeyNote(post);
+    const target = { userId, instanceUrl, postId: note.id, token: user.token };
+    if (isReactionUnconfirmed(userId, note.id)) {
+      // A repeat click must not undo a reaction that may already have succeeded.
+      const confirmed = await confirmReaction(target);
+      if (!confirmed) store.errors.push({ message: "リアクションの状態を確認できません" });
+      return false;
+    }
+    if (note.myReaction === reaction) return setMyReaction(target);
+    if (note.myReaction) {
+      if (!(await setMyReaction(target))) return false;
+      if (
+        !store.users.some(
+          (item) => item.id === userId && item.token === target.token && item.instanceId === instance.id,
+        ) ||
+        !store.instances.some((item) => item.id === instance.id && item.url === instanceUrl && item.type === "misskey")
+      ) {
+        store.errors.push({ message: "アカウント情報が変更されたため、リアクションの追加を中止しました" });
+        return false;
+      }
+    }
+    return setMyReaction(target, reaction);
   };
 
   const updatePost = async ({ postId }: { postId: string }) => {
@@ -582,50 +527,45 @@ export const useMisskeyStore = defineStore("misskey", () => {
     });
   };
 
-  const getFollowedChannels = async () => {
-    const timeline = getTimelineStore();
-    if (!timeline.currentUser) return [];
-    const result = await ipcInvoke("api", {
-      method: "misskey:getFollowedChannels",
-      instanceUrl: timeline.currentInstance?.url,
-      token: timeline.currentUser.token,
-    });
-    const channels = unwrapApiResult(result, "チャンネルの取得に失敗しました");
-    return channels ?? [];
+  /** Only use credentials belonging to the account edited in this settings row. */
+  const selectionAccess = (userId: string) => {
+    const user = store.users.find((item) => item.id === userId);
+    const instance = store.instances.find((item) => item.id === user?.instanceId);
+    if (user?.token && instance?.type === "misskey") return { instanceUrl: instance.url, token: user.token };
   };
 
-  const getMyAntennas = async () => {
-    const timeline = getTimelineStore();
-    if (!timeline.currentUser) return [];
-    const result = await ipcInvoke("api", {
-      method: "misskey:getMyAntennas",
-      instanceUrl: timeline.currentInstance?.url,
-      token: timeline.currentUser.token,
-    });
-    const antennas = unwrapApiResult(result, "アンテナの取得に失敗しました");
-    return antennas ?? [];
+  /** Load followed channels for the selected account. */
+  const getFollowedChannels = async (userId: string) => {
+    const access = selectionAccess(userId);
+    if (!access) return [];
+    const result = await ipcInvoke("api", { method: "misskey:getFollowedChannels", ...access });
+    return unwrapApiResult(result, "チャンネルの取得に失敗しました") ?? [];
   };
 
-  const getUserLists = async () => {
-    const timeline = getTimelineStore();
-    if (!timeline.currentUser) return [];
-    const result = await ipcInvoke("api", {
-      method: "misskey:getUserLists",
-      instanceUrl: timeline.currentInstance?.url,
-      token: timeline.currentUser.token,
-      userId: timeline.currentUser.id,
-    });
-    const lists = unwrapApiResult(result, "リストの取得に失敗しました");
-    return lists ?? [];
+  /** Load antennas for the selected account. */
+  const getMyAntennas = async (userId: string) => {
+    const access = selectionAccess(userId);
+    if (!access) return [];
+    const result = await ipcInvoke("api", { method: "misskey:getMyAntennas", ...access });
+    return unwrapApiResult(result, "アンテナの取得に失敗しました") ?? [];
   };
 
-  const fetchPosts = async () => {
+  /** Load lists for the selected account. */
+  const getUserLists = async (userId: string) => {
+    const access = selectionAccess(userId);
+    if (!access) return [];
+    const result = await ipcInvoke("api", { method: "misskey:getUserLists", ...access, userId });
+    return unwrapApiResult(result, "リストの取得に失敗しました") ?? [];
+  };
+
+  const fetchPosts = async (isLatest = () => true) => {
     const timeline = getTimelineStore();
     const request = captureTimelineRequest(store, timeline);
     if (!timeline.current || !timeline.currentUser || !timeline.currentInstance) {
       throw new Error("ユーザーが見つかりませんでした");
     }
     const target = timeline.current;
+    const previousIds = new Set(target.posts.map(({ id }) => id));
 
     const result = await ipcInvoke("api", {
       method: methodOfChannel[timeline.current.channel],
@@ -639,14 +579,14 @@ export const useMisskeyStore = defineStore("misskey", () => {
       limit: 40,
     });
 
-    if (!request.isValid()) return;
+    if (!isLatest() || !request.isValid()) return;
     const data = unwrapApiResult(result, `${timeline.currentInstance?.name}のタイムラインを取得できませんでした`);
     if (!Array.isArray(data)) return false;
 
     if (target.channel === "misskey:notifications") {
-      timeline.setNotifications(data, target.id);
+      timeline.mergeNotificationPage(target, data);
     } else if (timeline.current?.id === target.id && timeline.current.channel === target.channel) {
-      timeline.setPosts(data);
+      timeline.setPosts(data, previousIds);
     }
     return true;
   };
@@ -654,7 +594,8 @@ export const useMisskeyStore = defineStore("misskey", () => {
   const fetchDiffPosts = async () => {
     const timeline = getTimelineStore();
     const request = captureTimelineRequest(store, timeline);
-    if (store.timelines[timeline.currentIndex]?.posts?.length === 0) return;
+    const sinceId = timeline.newestServerPostId();
+    if (!sinceId) return timeline.fetchInitialPosts();
     if (timeline.current && timeline.currentUser && timeline.currentInstance) {
       try {
         const result = await ipcInvoke("api", {
@@ -666,7 +607,7 @@ export const useMisskeyStore = defineStore("misskey", () => {
           listId: timeline.current.options?.listId, // option
           query: timeline.current.options?.query, // option
           tag: timeline.current.options?.tag, // option
-          sinceId: timeline.newestServerPostId(),
+          sinceId,
           limit: 40,
         });
         if (!request.isCurrent()) return;
@@ -675,7 +616,7 @@ export const useMisskeyStore = defineStore("misskey", () => {
           `${timeline.currentInstance?.name}の追加タイムラインを取得できませんでした`,
         );
         if (!Array.isArray(data) || data.length === 0) return;
-        timeline.mergeFetchedPosts(data);
+        timeline.mergeFetchedPosts(data, sinceId);
       } catch (e) {
         if (!request.isCurrent()) return;
         store.$state.errors.push({
@@ -689,8 +630,9 @@ export const useMisskeyStore = defineStore("misskey", () => {
 
   return {
     addEmoji,
-    createMyReaction,
-    deleteMyReaction,
+    toggleMyReaction,
+    isReactionUnconfirmed,
+    refreshUnconfirmedReactions,
     voteInPoll,
     isVotingInPoll,
     deleteNote,

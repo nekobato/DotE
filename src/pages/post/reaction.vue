@@ -1,19 +1,13 @@
 <script setup lang="ts">
 import type { MisskeyEntities } from "@shared/types/misskey";
+import type { IpcSendEventMaps } from "@shared/types/ipc";
 import { PropType, onMounted, ref, watch } from "vue";
 import { ipcSend } from "@/utils/ipc";
 import EmojiPicker from "@/components/EmojiPicker.vue";
 
-type PageProps = {
-  instanceUrl: string;
-  token: string;
-  noteId: string;
-  emojis: MisskeyEntities.EmojiSimple[];
-};
-
 const props = defineProps({
   data: {
-    type: Object as PropType<PageProps>,
+    type: Object as PropType<IpcSendEventMaps["post:reaction"]>,
     required: true,
   },
 });
@@ -26,20 +20,19 @@ const close = () => {
   ipcSend("post:close");
 };
 
-const selectEmoji = async (emoji: MisskeyEntities.EmojiSimple) => {
+/** Return the original owner with the choice, never the currently visible account. */
+const selectEmoji = (emoji: MisskeyEntities.EmojiSimple) => {
   ipcSend("main:reaction", {
+    userId: props.data.userId,
+    instanceUrl: props.data.instanceUrl,
     postId: props.data.noteId,
     reaction: `:${emoji.name}@.:`,
   });
   close();
 };
 
-window.ipc?.on("post:reaction", () => {
-  emojiPickerRef.value?.resetSearch();
-});
-
 watch(
-  () => props.data.noteId,
+  () => props.data,
   () => {
     if (!props.data.noteId) {
       close();

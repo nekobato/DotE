@@ -86,9 +86,8 @@ export const isUnreadNotification = ({
   markerAt?: string;
   serverMarkerId?: string;
 }): boolean => {
-  if (isBlueskyNotification(notification) && !markerId && !markerAt) {
-    return !notification.isRead;
-  }
+  // Either client can advance the read position before the other one catches up.
+  if (isBlueskyNotification(notification) && notification.isRead) return false;
 
   const notificationId = resolveNotificationId(notification);
   if ("created_at" in notification) {
@@ -105,42 +104,32 @@ export const isUnreadNotification = ({
     return notificationTime > markerTime;
   }
 
-  return !markerId;
+  return isBlueskyNotification(notification) || !markerId;
 };
 
-/**
- * Count unread notifications using platform read state when available, otherwise using DotE's marker.
- */
-export const countUnreadNotifications = ({
-  notifications,
-  markerId,
-  markerAt,
-  serverMarkerId,
-}: {
+type NotificationList = {
   notifications: DotENotification[];
   markerId?: string;
   markerAt?: string;
   serverMarkerId?: string;
-}): number => {
-  const markerIndex = markerId
-    ? notifications.findIndex((notification) => resolveNotificationId(notification) === markerId)
-    : -1;
+};
 
-  if (
-    markerIndex >= 0 &&
-    !markerAt &&
-    !serverMarkerId &&
-    (!("created_at" in notifications[markerIndex]) || compareMastodonNotificationIds(markerId, markerId) === null)
-  ) {
-    return markerIndex;
+/** Use the same read position for row highlighting and the unread badge, including legacy ID-only markers. */
+export const unreadNotifications = ({ notifications, markerId, markerAt, serverMarkerId }: NotificationList) => {
+  if (markerId && !markerAt && !serverMarkerId) {
+    const index = notifications.findIndex((item) => resolveNotificationId(item) === markerId);
+    if (
+      index >= 0 &&
+      (!("created_at" in notifications[index]) || compareMastodonNotificationIds(markerId, markerId) === null)
+    ) {
+      return notifications.slice(0, index).filter((notification) => isUnreadNotification({ notification }));
+    }
   }
 
   return notifications.filter((notification) =>
-    isUnreadNotification({
-      notification,
-      markerId,
-      markerAt,
-      serverMarkerId,
-    }),
-  ).length;
+    isUnreadNotification({ notification, markerId, markerAt, serverMarkerId }),
+  );
 };
+
+/** Count unread entries in the loaded notification list. */
+export const countUnreadNotifications = (list: NotificationList): number => unreadNotifications(list).length;

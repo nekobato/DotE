@@ -12,20 +12,28 @@ const props = defineProps({
   },
   canBack: {
     type: Boolean,
-    default: true,
+    default: false,
   },
 });
 
 const router = useRouter();
 
+/** Only leave settings once a usable timeline exists. */
 const back = () => {
+  if (!props.canBack) return;
   router.push("/main/timeline");
 };
 </script>
 
 <template>
   <div class="window-header">
-    <button class="nn-button type-ghost exit" v-if="props.windowType === 'settings'" @click="back">
+    <button
+      v-if="props.windowType === 'settings' && props.canBack"
+      class="nn-button type-ghost exit"
+      type="button"
+      aria-label="戻る"
+      @click="back"
+    >
       <Icon icon="mingcute:arrow-left-line" class="nn-icon size-xsmall" />
     </button>
   </div>

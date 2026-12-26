@@ -8,6 +8,7 @@ import { useNotificationUnreadStore } from "@/store/notificationUnread";
 import { onBeforeMount, onBeforeUnmount, ref, watch } from "vue";
 import { RouterView, useRouter, useRoute } from "vue-router";
 import { useStream } from "@/composables/useStream";
+import { timelineSourceKey } from "@/utils/timelineSettings";
 import { useEventListener, useIntervalFn } from "@vueuse/core";
 import { summarizeDiagnosticError } from "@shared/diagnostics";
 
@@ -52,25 +53,19 @@ watch(
 useEventListener("focus", notificationUnreadStore.refresh);
 
 /**
- * Return the reactive sources that define the active stream subscription.
+ * Compare subscription values individually so an unchanged settings reload keeps the stream alive.
  */
-const timelineStreamSources = () =>
-  [
-    route.name,
-    timelineStore.isTimelineAvailable,
-    timelineStore.current?.id,
-    timelineStore.current?.userId,
-    timelineStore.current?.channel,
-    timelineStore.current?.updateInterval,
-    timelineStore.current?.options?.channelId,
-    timelineStore.current?.options?.antennaId,
-    timelineStore.current?.options?.listId,
-    timelineStore.current?.options?.tag,
-    timelineStore.current?.options?.query,
-    timelineStore.current?.options?.feedUri,
-    timelineStore.current?.options?.searchSort,
-    timelineStore.currentInstance?.url,
-  ] as const;
+const timelineStreamSources = [
+  () => route.name,
+  () => timelineStore.isTimelineAvailable,
+  () => timelineStore.current,
+  () => timelineStore.current && timelineSourceKey(timelineStore.current),
+  () => timelineStore.currentUser?.token,
+  () => timelineStore.currentUser?.blueskySession?.did,
+  () => timelineStore.currentInstance?.id,
+  () => timelineStore.currentInstance?.type,
+  () => timelineStore.currentInstance?.url,
+] as const;
 
 /**
  * Keep the stream connection aligned with the current route and timeline selection.
@@ -84,13 +79,7 @@ const syncStreamConnection = () => {
   initStream();
 };
 
-watch(
-  timelineStreamSources,
-  () => {
-    syncStreamConnection();
-  },
-  { immediate: true },
-);
+watch(timelineStreamSources, syncStreamConnection, { immediate: true });
 
 const startup = ref<"loading" | "ready" | "error">("loading");
 

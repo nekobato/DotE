@@ -10,6 +10,7 @@ export const apiRequest = {
   ["misskey:getEmojis"]: misskeyRequest.misskeyGetEmojis,
   ["misskey:uploadFile"]: misskeyRequest.misskeyUploadFile,
   ["misskey:getTimelineHome"]: misskeyRequest.misskeyGetTimelineHome,
+  ["misskey:getTimelineSocial"]: misskeyRequest.misskeyGetTimelineSocial,
   ["misskey:getTimelineLocal"]: misskeyRequest.misskeyGetTimelineLocal,
   ["misskey:getTimelineGlobal"]: misskeyRequest.misskeyGetTimelineGlobal,
   ["misskey:getTimelineChannel"]: misskeyRequest.misskeyGetTimelineChannel,

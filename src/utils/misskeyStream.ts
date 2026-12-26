@@ -17,6 +17,7 @@ export const webSocketState = {
 export type MisskeyStreamChannel =
   | "globalTimeline"
   | "homeTimeline"
+  | "main"
   | "hybridTimeline"
   | "localTimeline"
   | "userList"
@@ -111,7 +112,8 @@ export const useMisskeyStream = ({
     onError(_, error) {
       console.error("ws:error", error);
     },
-    onMessage(_, event) {
+    onMessage(socket, event) {
+      if (socket !== ws.value || !connection) return;
       try {
         const data = JSON.parse(event.data);
         switch (data.type) {

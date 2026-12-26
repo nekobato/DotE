@@ -83,7 +83,7 @@ const postType = computed(() => {
 });
 
 const postAtttachments = computed(() => {
-  const files = props.post.media_attachments;
+  const files = post.value.media_attachments;
   return files.map((file) => ({
     type: file.type as "image" | "video" | "audio",
     url: file.url ?? undefined,
@@ -92,7 +92,7 @@ const postAtttachments = computed(() => {
       width: file.meta?.original?.width,
       height: file.meta?.original?.height,
     },
-    isSensitive: props.post.sensitive,
+    isSensitive: post.value.sensitive,
   }));
 });
 
@@ -241,7 +241,7 @@ const runPostAction = (command: string) => {
         </div>
       </div>
     </div>
-    <PostAttachmentsContainer class="attachments" v-if="postAtttachments">
+    <PostAttachmentsContainer class="attachments" v-if="postAtttachments.length">
       <PostAttachments :attachments="postAtttachments" />
     </PostAttachmentsContainer>
     <div class="reactions" v-if="props.showReactions">
